@@ -77,15 +77,14 @@ from .cycle_info_writer import (
     cycle_log_file,
 )
 from .data import WorkloadAction
+from .elasticity.rendezvous_manager import RendezvousManager
 from .ipc_connector import IpcConnector
 from .launcher import FT_LAUNCHER_IPC_SOCKET, UnhealthyNodeException, get_node_health_check
 from .rdzv_utils import (
     ROUND_SEAL_DEADLINE,
     ROUND_SEAL_TARGET_MET,
-    ElasticRoundConfig,
     RoundMembership,
     RoundSeal,
-    elastic_round_config_from_rdzv_configs,
     encode_round_membership,
     encode_round_seal,
     rendezvous_store_prefix,
@@ -247,8 +246,6 @@ class RendezvousSettings:
             when a standby node becomes active.
         segment_health_check_dir:
             Shared directory containing segment health decision artifacts.
-        elastic:
-            Elastic round sizes and waits. None trains min_nodes in every round.
     """
 
     run_id: str
@@ -261,7 +258,6 @@ class RendezvousSettings:
     replacement_group_size: Optional[int] = None
     nproc_per_node: int = 1  # Default to 1 if not specified
     segment_health_check_dir: Optional[str] = None
-    elastic: Optional[ElasticRoundConfig] = None
 
 
 @dataclass(eq=True, order=True, frozen=True)
@@ -622,9 +618,10 @@ class _RendezvousBarrierState:
             detection latency. Higher values reduce store load but increase latency.
         cycle_log_prefix: Base per-cycle application log path used by the
             rendezvous host to submit cycle logs for attribution.
-        elastic: Elastic round sizes and waits. When set, the store host seals each
-            round at a whole number of replicas, between min and max, instead of at
-            min_nodes. None keeps the fixed size min_nodes.
+        rendezvous_manager: The elastic rounds' RendezvousManager (store host only). When
+            set, the store host seals each round at an allowed number of replicas, with the
+            target the manager holds, instead of at min_nodes. None keeps the fixed size
+            min_nodes.
 
     This design trades some synchronization guarantees for better fault tolerance
     and operational flexibility in production environments.
@@ -641,7 +638,7 @@ class _RendezvousBarrierState:
         replacement_group_size: Optional[int] = None,
         stale_check_interval: float = 10.0,
         cycle_log_prefix: Optional[str] = None,
-        elastic: Optional[ElasticRoundConfig] = None,
+        rendezvous_manager: Optional[RendezvousManager] = None,
     ):
         self.store = store
         self.run_id = run_id
@@ -651,7 +648,7 @@ class _RendezvousBarrierState:
         self.segment = segment
         self.replacement_group_size = replacement_group_size
         self.stale_check_interval = stale_check_interval
-        self.elastic = elastic
+        self.rendezvous_manager = rendezvous_manager
         # Training nodes of the round this node last read its rank in (from the rank
         # value), or None if the value has none (written by an older store host).
         self._active_world_size: Optional[int] = None
@@ -670,6 +667,9 @@ class _RendezvousBarrierState:
         self._standby_node_addrs: Optional[List[str]] = None
         # Group ranks of active nodes, parallel to _active_node_addrs (same slot order)
         self._active_ranks: Optional[List[int]] = None
+        # Standby nodes as (addr, replacement_group_id), in standby-rank order (set with
+        # _standby_node_addrs, for the rendezvous manager's spares and surplus).
+        self._standby_nodes_by_rank: Optional[List[Tuple[str, Optional[str]]]] = None
         # Sends the cycle info towards the CycleAnalyzer: when this host closes a round, and
         # again when that cycle ends.
         self._cycle_info_publisher: Optional[CycleInfoPublisher] = None
@@ -897,41 +897,43 @@ class _RendezvousBarrierState:
         # Calculate total available complete segments across all domains
         return sum(count // segment for count in domain_to_count.values())
 
-    def _round_target_replicas(self) -> int:
-        """Return the number of replicas the current elastic round aims for.
-
-        The target is max_replicas for now; the elasticity manager will set it per round.
-        """
-        assert self.elastic is not None
-        return self.elastic.max_replicas
-
-    def _decide_round_seal(
-        self, participants: List[Participant], deadline_passed: bool
-    ) -> Optional[Tuple[int, int, str]]:
-        """Decide whether the current elastic round seals, and at how many replicas.
+    def _feasible_replicas(self, participants: List[Participant]) -> int:
+        """Return the largest allowed number of replicas the participants fill, or 0.
 
         Args:
             participants: Active candidates: present, healthy, in complete replacement
                 groups.
+        """
+        assert self.rendezvous_manager is not None
+        config = self.rendezvous_manager.config
+        segment = self.segment if self.segment is not None else 1
+        # replica_nodes is a multiple of segment (validated), so a whole number of replicas
+        # is always a whole number of segments.
+        fillable = self._count_complete_segments(participants) * segment // config.replica_nodes
+        feasible = config.replicas.largest_at_most(fillable)
+        return feasible if feasible is not None else 0
+
+    @staticmethod
+    def _decide_round_seal(
+        feasible: int, target: int, deadline_passed: bool
+    ) -> Optional[Tuple[int, int, str]]:
+        """Decide whether the current elastic round seals, and at how many replicas.
+
+        Args:
+            feasible: The largest allowed number of replicas the candidates fill, or 0.
+            target: The round's target, in replicas.
             deadline_passed: Whether the round's wait has passed.
 
         Returns:
             (target_replicas, replicas, reason) if the round seals now, else None:
               - the candidates fill the target: seal at the target (ROUND_SEAL_TARGET_MET);
-              - the wait has passed and they fill at least min_replicas: seal at the largest
-                number of replicas they fill (ROUND_SEAL_DEADLINE).
+              - the wait has passed and they fill an allowed size: seal at the largest one
+                (ROUND_SEAL_DEADLINE).
         """
-        elastic = self.elastic
-        assert elastic is not None
-        segment = self.segment if self.segment is not None else 1
-        # replica_nodes is a multiple of segment (validated), so a whole number of replicas
-        # is always a whole number of segments.
-        fillable = self._count_complete_segments(participants) * segment // elastic.replica_nodes
-        target = self._round_target_replicas()
-        if fillable >= target:
+        if feasible >= target:
             return target, target, ROUND_SEAL_TARGET_MET
-        if deadline_passed and fillable >= elastic.min_replicas:
-            return target, fillable, ROUND_SEAL_DEADLINE
+        if deadline_passed and feasible > 0:
+            return target, feasible, ROUND_SEAL_DEADLINE
         return None
 
     def _sort_rankable_participants(
@@ -1560,11 +1562,13 @@ class _RendezvousBarrierState:
         round_done_key=1.  All rank keys are written BEFORE round_done_key=1 is set, so
         any participant that sees round_done=1 in Step 3 can immediately read its rank.
 
-        Without elasticity, the round trains min_nodes. With elasticity (self.elastic), it
-        trains a whole number of replicas, decided by _decide_round_seal: the target as soon
-        as the candidates fill it, or, once the round's wait has passed, the largest number
-        they fill, if at least min_replicas. Otherwise it keeps waiting, up to the join
-        timeout. The seal is written to round_seal_key before the round is released.
+        Without elasticity, the round trains min_nodes. With elasticity
+        (self.rendezvous_manager), it trains an allowed number of replicas, decided by
+        _decide_round_seal: the target, which the manager holds, as soon as the candidates
+        fill it, or, once the round's wait has passed, the largest allowed size they fill.
+        Otherwise it keeps waiting, up to the join timeout. The seal is written to
+        round_seal_key before the round is released. The manager is told when the round
+        opens, when the nodes present change, and when it seals.
 
         Raises:
             RendezvousClosedError: If shutdown is detected (too many unhealthy nodes).
@@ -1581,11 +1585,15 @@ class _RendezvousBarrierState:
         last_call_logged_deadline: Optional[float] = None
         # Elastic rounds: after this time, the round seals at fewer replicas than the target.
         # Measured from the round's start, like the join timeout.
+        rm = self.rendezvous_manager
         seal_wait_seconds = 0.0
-        seal_deadline: Optional[float] = None
-        if self.elastic is not None:
-            seal_wait_seconds = self.elastic.wait_seconds(self._round)
+        seal_deadline = 0.0
+        if rm is not None:
+            seal_wait_seconds = rm.config.wait_seconds(self._round)
             seal_deadline = self._rendezvous_start_time + seal_wait_seconds
+            rm.round_opened(
+                self._round, seal_wait_seconds, time.time() + seal_deadline - time.monotonic()
+            )
         if self._round > 0:
             self._request_terminal_attribution_for_round(self._round - 1)
 
@@ -1622,6 +1630,10 @@ class _RendezvousBarrierState:
 
             # Only attempt snapshot + constraint check when enough nodes have joined.
             if current_joined < min_nodes:
+                if rm is not None:
+                    # Below min_nodes no allowed size fits. Answer the manager's requests.
+                    rm.capacity(self._round, current_joined, 0)
+                    rm.round_target(self._round)
                 time.sleep(0.1)
                 continue
 
@@ -1713,19 +1725,22 @@ class _RendezvousBarrierState:
             )
             check_start = time.monotonic()
             seal_decision = None
-            if seal_deadline is None:
+            if rm is None:
                 world_size = min_nodes
                 constraint_satisfied = self._can_meet_segment_constraint(
                     complete_replacement_group_participants, min_nodes
                 )
             else:
+                feasible = self._feasible_replicas(complete_replacement_group_participants)
+                rm.capacity(self._round, len(current_round_participants), feasible)
                 seal_decision = self._decide_round_seal(
-                    complete_replacement_group_participants,
+                    feasible,
+                    rm.round_target(self._round),
                     deadline_passed=check_start >= seal_deadline,
                 )
                 constraint_satisfied = seal_decision is not None
                 if seal_decision is not None:
-                    world_size = seal_decision[1] * self.elastic.replica_nodes
+                    world_size = seal_decision[1] * rm.config.replica_nodes
             check_elapsed = time.monotonic() - check_start
 
             if not constraint_satisfied:
@@ -1818,25 +1833,34 @@ class _RendezvousBarrierState:
                 active_candidate_participants=complete_replacement_group_participants,
                 standby_only_participants=incomplete_replacement_group_participants,
             )
+            seal: Optional[RoundSeal] = None
             if seal_decision is not None:
                 target_replicas, replicas, reason = seal_decision
-                self._record_round_seal(
-                    RoundSeal(
-                        target_replicas=target_replicas,
-                        replicas=replicas,
-                        active_nodes=world_size,
-                        standby_nodes=len(self._standby_node_addrs or ()),
-                        reason=reason,
-                        wait_seconds=seal_wait_seconds,
-                        sealed_after_seconds=round(
-                            time.monotonic() - self._rendezvous_start_time, 3
-                        ),
-                    )
+                seal = RoundSeal(
+                    target_replicas=target_replicas,
+                    replicas=replicas,
+                    active_nodes=world_size,
+                    standby_nodes=len(self._standby_node_addrs or ()),
+                    reason=reason,
+                    wait_seconds=seal_wait_seconds,
+                    sealed_after_seconds=round(time.monotonic() - self._rendezvous_start_time, 3),
                 )
+                self._record_round_seal(seal)
             closed_round = self._round
             self.store.set(self.round_done_key, "1".encode('utf-8'))
             # Lets clients that do not join the rendezvous find each node's rank.
             self._publish_round_membership(closed_round)
+            if rm is not None and seal is not None:
+                # Both in rank order.
+                active_by_rank = sorted(
+                    zip(self._active_ranks or (), self._active_node_addrs or ())
+                )
+                rm.round_sealed(
+                    closed_round,
+                    seal,
+                    active=[addr for _, addr in active_by_rank],
+                    standby=list(self._standby_nodes_by_rank or ()),
+                )
             # After the release, so it never holds the participants, and before the
             # attribution POST, so the start time is not delayed by it.
             self._publish_cycle_start_as_host(closed_round)
@@ -2532,6 +2556,7 @@ class _RendezvousBarrierState:
         self._active_node_addrs = []
         self._standby_node_addrs = []
         self._active_ranks = []
+        standby_by_rank: List[Tuple[int, str, Optional[str]]] = []
         for slot in range(1, slot_count + 1):
             entry = slot_participants[slot - 1]
             if entry is None:
@@ -2548,6 +2573,7 @@ class _RendezvousBarrierState:
                     self._active_ranks.append(assigned_group_rank)
                 else:
                     self._standby_node_addrs.append(node_desc_item.addr)
+                    standby_by_rank.append((assigned_group_rank, node_desc_item.addr, entry[3]))
 
                 rank_key = f"{self.prefix}:slot_{slot}_rank"
                 rank_value = self._pack_rank_value(
@@ -2559,6 +2585,9 @@ class _RendezvousBarrierState:
                 rank_keys.append(rank_key)
                 rank_values.append(rank_value)
 
+        self._standby_nodes_by_rank = [
+            (addr, group_id) for _, addr, group_id in sorted(standby_by_rank)
+        ]
         self.store.multi_set(rank_keys, rank_values)
         self._remember_previous_active_membership(
             active_candidate_participants, assigned_group_ranks, world_size
@@ -2650,7 +2679,6 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
         attribution_enforce_stop: bool = False,
         cycle_log_prefix: Optional[str] = None,
         segment_health_check_dir: Optional[str] = None,
-        elastic: Optional[ElasticRoundConfig] = None,
     ):
         """Create a new :py:class:`FtRendezvousBarrierHandler`.
 
@@ -2687,8 +2715,6 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
                 Endpoint of the attribution service.
             attribution_enforce_stop:
                 Whether a STOP verdict ends the job. False observes and logs only.
-            elastic:
-                Elastic round sizes and waits. None trains min_nodes in every round.
         """
         # We associate each handler instance with a unique node descriptor.
         node = cls._node_desc_generator.generate(local_addr)
@@ -2704,7 +2730,6 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             replacement_group_size=replacement_group_size,
             nproc_per_node=nproc_per_node,
             segment_health_check_dir=segment_health_check_dir,
-            elastic=elastic,
         )
 
         return cls(
@@ -2762,14 +2787,6 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             settings.segment_health_check_dir
         ):
             raise ValueError("segment_health_check_dir must be an absolute path.")
-        if settings.elastic is not None:
-            settings.elastic.validate(
-                settings.min_nodes,
-                settings.max_nodes,
-                settings.segment,
-                settings.replacement_group_size,
-                settings.timeout.join.total_seconds(),
-            )
 
         self._this_node = node
         self._settings = settings
@@ -2785,7 +2802,6 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             settings.replacement_group_size,
             stale_check_interval=10.0,  # Check for stale rounds every 10 seconds
             cycle_log_prefix=cycle_log_prefix,
-            elastic=settings.elastic,
         )
         self._assigned_rank = None
         self._world_size = None
@@ -3394,19 +3410,6 @@ def create_handler(
     |                            | default path /sys/class/infiniband/{nic}/ports/1/    |
     |                            | state).                                              |
     +----------------------------+------------------------------------------------------+
-    | replica_nodes,             | Elastic rounds; set all five or none. Each round     |
-    | min_replicas,              | trains a whole number of replicas of replica_nodes   |
-    | max_replicas,              | nodes. It seals at max_replicas as soon as the       |
-    | wait_startup,              | joined nodes fill them, or, after its wait, at the   |
-    | wait_recovery              | largest number they fill, if >= min_replicas. Round  |
-    |                            | 0 waits wait_startup seconds, later rounds           |
-    |                            | wait_recovery. min_nodes must equal min_replicas *   |
-    |                            | replica_nodes, max_nodes must be at least            |
-    |                            | max_replicas * replica_nodes, replica_nodes a        |
-    |                            | multiple of segment and of replacement_group_size,   |
-    |                            | and both waits below join_timeout. Defaults to None  |
-    |                            | (every round trains min_nodes).                      |
-    +----------------------------+------------------------------------------------------+
     """
     try:
         timeout = RendezvousTimeout(
@@ -3432,7 +3435,6 @@ def create_handler(
         )
         cycle_log_prefix = params.config.get('cycle_log_prefix', None)
         segment_health_check_dir = params.config.get('segment_health_check_dir', None)
-        elastic = elastic_round_config_from_rdzv_configs(params.config)
 
         return FtRendezvousBarrierHandler.from_backend(
             params.run_id,
@@ -3454,7 +3456,6 @@ def create_handler(
             attribution_enforce_stop=attribution_enforce_stop,
             cycle_log_prefix=cycle_log_prefix,
             segment_health_check_dir=segment_health_check_dir,
-            elastic=elastic,
         )
     except Exception as e:
         construct_and_record_rdzv_event(

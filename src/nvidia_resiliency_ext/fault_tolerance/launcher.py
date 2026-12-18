@@ -113,6 +113,7 @@ from nvidia_resiliency_ext.fault_tolerance.data import (
     TimeoutStopMsg,
     UpdateConfigMsg,
 )
+from nvidia_resiliency_ext.fault_tolerance.elasticity import ElasticityConfig
 from nvidia_resiliency_ext.fault_tolerance.launcher_error_reporting import launcher_error_reporter
 from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import PipeBasedLogsSpecs
 from nvidia_resiliency_ext.fault_tolerance.progress_tracker import TrainingProgressTracker
@@ -3127,6 +3128,17 @@ def get_args_parser() -> ArgumentParser:
     )
 
     parser.add_argument(
+        "--ft-elasticity-config",
+        "--ft_elasticity_config",
+        type=str,
+        default=None,
+        dest="ft_elasticity_config",
+        help="Path of a JSON file with an 'elasticity' object: the allowed sizes in "
+        "replicas, nodes per replica, hot spares, round waits, growth timing and per-size "
+        "training arguments. The launcher checks it at startup. Default: None (fixed size).",
+    )
+
+    parser.add_argument(
         "--ft-skip-section-response",
         "--ft-skip_section_response",
         type=str_to_bool,
@@ -3478,6 +3490,52 @@ def _validate_attribution_requires_per_cycle_applog(
             "Attribution service needs per-cycle application logs as analysis input."
         )
 
+
+def _check_elasticity_config(
+    args: Any,
+    fault_tol_cfg: FaultToleranceConfig,
+    min_nodes: int,
+    max_nodes: int,
+    rdzv_configs: Dict[str, Any],
+) -> Optional[ElasticityConfig]:
+    """Load the elasticity config, if given, and check it against the launch settings.
+
+    Fails the launch on an invalid config, and logs the training arguments of every allowed
+    size, so a bad override shows up at startup rather than at the first resize.
+    """
+    if not fault_tol_cfg.elasticity_config:
+        return None
+    elastic_cfg = ElasticityConfig.load(fault_tol_cfg.elasticity_config)
+
+    # The same effective join timeout as the rendezvous gets (LaunchConfig applies the defaults).
+    effective_rdzv_configs = dict(rdzv_configs)
+    default_rendezvous_timeouts(effective_rdzv_configs)
+    join_timeout = float(
+        effective_rdzv_configs.get("join_timeout", effective_rdzv_configs["timeout"])
+    )
+    task_nodes = rdzv_configs.get("replacement_group_size")
+    if task_nodes is None and is_slurm_job_array():
+        task_nodes = os.getenv("SLURM_NNODES", os.getenv("SLURM_JOB_NUM_NODES"))
+    elastic_cfg.validate_for_launch(
+        min_nodes,
+        max_nodes,
+        fault_tol_cfg.segment,
+        None if task_nodes is None else int(task_nodes),
+        join_timeout,
+    )
+
+    logger.info(
+        "Elasticity: %s replica(s) of %s nodes, allowed sizes %s, %s hot spare task(s)",
+        elastic_cfg.replicas.min,
+        elastic_cfg.replica_nodes,
+        list(elastic_cfg.replicas.allowed),
+        elastic_cfg.spares.hot,
+    )
+    for replicas, train_args in elastic_cfg.all_train_args(args.training_script_args).items():
+        logger.info("Elasticity: training arguments at %s replica(s): %s", replicas, train_args)
+    return elastic_cfg
+
+
 def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -> Tuple[LaunchConfig, Union[Callable, str], List[str]]:
     # If ``args`` not passed, defaults to ``sys.argv[:1]``
     fault_tol_cfg = FaultToleranceConfig.from_args(args)
@@ -3586,6 +3644,9 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
 
     # Pass segment-related configs to rendezvous config
     rdzv_configs['segment'] = fault_tol_cfg.segment
+
+    # Checked here, on every node, so a bad config stops the launch early. Rounds don't use it yet.
+    _check_elasticity_config(args, fault_tol_cfg, min_nodes, max_nodes, rdzv_configs)
 
     # Pass NIC health check configs to rendezvous config
     rdzv_configs['enable_nic_healthcheck'] = fault_tol_cfg.enable_nic_healthcheck

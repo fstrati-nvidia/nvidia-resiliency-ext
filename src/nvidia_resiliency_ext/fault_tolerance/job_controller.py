@@ -44,13 +44,18 @@ from nvidia_resiliency_ext.fault_tolerance.cycle_info.grpc_transport import Grpc
 from nvidia_resiliency_ext.fault_tolerance.cycle_info.queued_publisher import (
     QueuedCycleInfoPublisher,
 )
+from nvidia_resiliency_ext.fault_tolerance.elasticity import (
+    ElasticityConfig,
+    ElasticManager,
+    RendezvousManager,
+    cluster_manager_from_env,
+)
 from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
     _get_replacement_group_size,
     _NodeDescGenerator,
     _RendezvousBarrierState,
 )
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
-    elastic_round_config_from_rdzv_configs,
     rdzv_config_get_as_bool,
     rdzv_config_get_as_float,
 )
@@ -172,9 +177,18 @@ def _run_control_rendezvous_loop(
     replacement_group_size = _get_replacement_group_size(params)
     if replacement_group_size is not None and replacement_group_size < 1:
         raise ValueError("replacement_group_size must be a positive integer")
-    elastic = elastic_round_config_from_rdzv_configs(rdzv_configs)
-    if elastic is not None:
-        elastic.validate(min_nodes, max_nodes, ft_cfg.segment, replacement_group_size, join_timeout)
+    # Elastic rounds only with an elasticity config: the RM holds each round's target and
+    # reports the rounds to the EM, which runs in its own thread. The EM reaches the scheduler
+    # through a cluster manager, if the environment provides one; it runs in a child process.
+    rendezvous_manager: Optional[RendezvousManager] = None
+    elastic_manager: Optional[ElasticManager] = None
+    if ft_cfg.elasticity_config:
+        elasticity = ElasticityConfig.load(ft_cfg.elasticity_config)
+        elasticity.validate_for_launch(
+            min_nodes, max_nodes, ft_cfg.segment, replacement_group_size, join_timeout
+        )
+        rendezvous_manager = RendezvousManager(elasticity, replacement_group_size)
+        elastic_manager = ElasticManager(elasticity, rendezvous_manager, cluster_manager_from_env())
 
     state = _RendezvousBarrierState(
         store=store,
@@ -186,7 +200,7 @@ def _run_control_rendezvous_loop(
         segment=ft_cfg.segment,
         replacement_group_size=replacement_group_size,
         cycle_log_prefix=args.ft_per_cycle_applog_prefix,
-        elastic=elastic,
+        rendezvous_manager=rendezvous_manager,
     )
     node = _NodeDescGenerator().generate(args.local_addr)
 
@@ -212,6 +226,8 @@ def _run_control_rendezvous_loop(
         state._cycle_info_publisher = cycle_info_publisher
 
     try:
+        if elastic_manager is not None:
+            elastic_manager.start()
         while not stop_event.is_set():
             try:
                 closed_round = state.close_current_round_as_host(
@@ -229,6 +245,8 @@ def _run_control_rendezvous_loop(
 
         state._request_terminal_attribution_for_submitted_cycle()
     finally:
+        if elastic_manager is not None:
+            elastic_manager.stop()
         # The rendezvous shut down: the last cycle ended, as no next round will open.
         state.publish_cycle_end_as_host()
         state._cycle_info_publisher = None

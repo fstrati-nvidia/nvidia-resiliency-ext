@@ -121,6 +121,9 @@ class FaultToleranceConfig:
       timeouts, uploaded as per-node, per-cycle text files (disabled by default). Set by
       the ``--ft-timeout-dump-*`` options; the shared destination is derived from
       ``--ft-nvrx-logfile``. See the timeout dumps guide.
+    * `elasticity_config` [str|None] Path of a JSON file with an ``"elasticity"`` object:
+      replica-granular sizes, waits, growth timing and per-size training arguments. See
+      ``fault_tolerance.elasticity.config``. Default: None (fixed size).
 
     If any timeout is None, it has no effect (as if it was +INF).
     All timeouts can be deduced and set during runtime.
@@ -172,6 +175,9 @@ class FaultToleranceConfig:
 
     # Segment health check: shared directory containing per-task decision artifacts
     segment_health_check_dir: Optional[str] = None
+
+    # Elasticity: path of the file with the user's elasticity section; None = fixed size
+    elasticity_config: Optional[str] = None
 
     # Optional timeout dumps; shared destination is derived from --ft-nvrx-logfile.
     timeout_dump: TimeoutDumpConfig = dataclasses.field(default_factory=TimeoutDumpConfig)

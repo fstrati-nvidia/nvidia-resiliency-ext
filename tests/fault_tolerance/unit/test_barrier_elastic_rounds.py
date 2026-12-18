@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for elastic rendezvous rounds: sealing at a whole number of replicas.
+"""Unit tests for elastic rendezvous rounds: sealing at an allowed number of replicas.
 
-The store host seals a round at its target as soon as the joined nodes fill it, or, once
-the round's wait has passed, at the largest number of replicas they fill, if at least
-min_replicas. These tests drive _host_close_round on a seeded in-process store.
+The store host seals a round at its target, held by the RendezvousManager (RM), as soon as
+the joined nodes fill it, or, once the round's wait has passed, at the largest allowed size
+they fill. These tests drive _host_close_round on a seeded in-process store, and check what
+the RM reports to the ElasticManager (EM).
 """
 
 import time
@@ -18,8 +19,15 @@ from torch.distributed.elastic.rendezvous.api import RendezvousGracefulExitError
 from nvidia_resiliency_ext.fault_tolerance import (
     ft_rendezvous_barrier as ft_rendezvous_barrier_module,
 )
+from nvidia_resiliency_ext.fault_tolerance.elasticity import (
+    CapacityChanged,
+    ElasticityConfig,
+    ElasticManager,
+    RendezvousManager,
+    RoundSealed,
+    RoundStarted,
+)
 from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
-    FtRendezvousBarrierHandler,
     GroupRankStatus,
     RendezvousTimeoutError,
     _NodeDesc,
@@ -29,9 +37,7 @@ from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
     ROUND_SEAL_DEADLINE,
     ROUND_SEAL_TARGET_MET,
-    ElasticRoundConfig,
     RoundSeal,
-    elastic_round_config_from_rdzv_configs,
     encode_round_seal,
     parse_round_seal,
     round_seal_key,
@@ -41,17 +47,26 @@ JOIN_TIMEOUT_SECS = 2.0
 CONTROL_NODE = _NodeDesc("control", 10, 0)
 
 
-def _elastic(replica_nodes=2, min_replicas=1, max_replicas=2, startup=1.0, recovery=1.0):
-    return ElasticRoundConfig(
-        replica_nodes=replica_nodes,
-        min_replicas=min_replicas,
-        max_replicas=max_replicas,
-        startup_wait_seconds=startup,
-        recovery_wait_seconds=recovery,
+def _config(replica_nodes=2, replicas=None, startup=1.0, recovery=1.0, hot=0):
+    return ElasticityConfig.from_dict(
+        {
+            "replica_nodes": replica_nodes,
+            "replicas": replicas or {"range": {"min": 1, "max": 2}},
+            "spares": {"hot": hot},
+            "wait": {"startup": startup, "recovery": recovery},
+        }
     )
 
 
-def _make_state(elastic, segment=None, replacement_group_size=None, run_id="elastic"):
+def _rm(replacement_group_size=None, **config):
+    """An RM whose messages are collected in rm.messages."""
+    rm = RendezvousManager(_config(**config), replacement_group_size)
+    rm.messages = []
+    rm.set_listener(rm.messages.append)
+    return rm
+
+
+def _make_state(rm, segment=None, replacement_group_size=None, run_id="elastic"):
     state = _RendezvousBarrierState(
         store=HashStore(),
         run_id=run_id,
@@ -59,7 +74,7 @@ def _make_state(elastic, segment=None, replacement_group_size=None, run_id="elas
         join_timeout_seconds=JOIN_TIMEOUT_SECS,
         segment=segment,
         replacement_group_size=replacement_group_size,
-        elastic=elastic,
+        rendezvous_manager=rm,
     )
     # Check the snapshot on every pass instead of once a second.
     state._compute_step2_poll_interval = lambda min_nodes, segment_check_interval: 0.0
@@ -95,12 +110,16 @@ def _seal(state):
     return parse_round_seal(state.store.get(round_seal_key(state.run_id, state._round)))
 
 
+def _of_type(messages, message_type):
+    return [m for m in messages if isinstance(m, message_type)]
+
+
 # --- Sealing ---------------------------------------------------------------------------
 
 
 def test_seals_at_target_as_soon_as_it_is_met():
     """2 replicas of 2 nodes plus a spare: seals at 2 replicas well before the wait."""
-    state = _make_state(_elastic(startup=1.5))
+    state = _make_state(_rm(startup=1.5))
     _seed(state, [_node(i) for i in range(5)])
 
     start = time.monotonic()
@@ -122,7 +141,7 @@ def test_seals_at_target_as_soon_as_it_is_met():
 
 def test_seals_smaller_when_the_wait_passes():
     """3 nodes fill only 1 replica of 2 nodes: seals at 1 replica after the wait."""
-    state = _make_state(_elastic(startup=0.3))
+    state = _make_state(_rm(startup=0.3))
     _seed(state, [_node(i) for i in range(3)])
 
     _close(state, min_nodes=2, max_nodes=5)
@@ -135,9 +154,21 @@ def test_seals_smaller_when_the_wait_passes():
     assert {_rank_fields(state, slot)[3] for slot in range(1, 4)} == {2}
 
 
+def test_seals_at_the_largest_allowed_size_not_the_largest_fillable():
+    """Allowed sizes 1 and 3, target 3: nodes for 2 replicas seal at 1, the largest allowed."""
+    state = _make_state(_rm(replicas={"list": [1, 3]}, startup=0.2))
+    _seed(state, [_node(i) for i in range(5)])  # 2 replicas of 2 nodes, plus one
+
+    _close(state, min_nodes=2, max_nodes=6)
+
+    seal = _seal(state)
+    assert (seal.reason, seal.target_replicas, seal.replicas) == (ROUND_SEAL_DEADLINE, 3, 1)
+    assert (seal.active_nodes, seal.standby_nodes) == (2, 3)
+
+
 def test_recovery_rounds_use_the_recovery_wait():
-    """Rounds after round 0 wait wait_recovery, not wait_startup."""
-    state = _make_state(_elastic(startup=1.9, recovery=0.2))
+    """Rounds after round 0 wait wait.recovery, not wait.startup."""
+    state = _make_state(_rm(startup=1.9, recovery=0.2))
     state._round = 1
     _seed(state, [_node(i) for i in range(3)])
 
@@ -150,11 +181,10 @@ def test_recovery_rounds_use_the_recovery_wait():
 
 
 def test_waits_until_join_timeout_below_min_replicas():
-    """Fewer than min_replicas after the wait: no seal, the join timeout ends the round."""
-    state = _make_state(
-        _elastic(min_replicas=2, max_replicas=2, startup=0.1), replacement_group_size=2
-    )
-    # 4 nodes joined, but only group A is complete: 1 replica, below min_replicas.
+    """No allowed size fits after the wait: no seal, the join timeout ends the round."""
+    rm = _rm(replicas={"range": {"min": 2, "max": 2}}, startup=0.1)
+    state = _make_state(rm, replacement_group_size=2)
+    # 4 nodes joined, but only group A is complete: 1 replica, below the minimum 2.
     _seed(state, [_node(0, group="A"), _node(1, group="A"), _node(2, group="B"), _node(3)])
 
     with pytest.raises(RendezvousTimeoutError):
@@ -162,11 +192,14 @@ def test_waits_until_join_timeout_below_min_replicas():
 
     assert state.store.get(state.round_done_key) == b"0"
     assert not state.store.check([round_seal_key(state.run_id, state._round)])
+    # All 4 nodes are present, but they fill no allowed size.
+    assert _of_type(rm.messages, CapacityChanged)[-1] == CapacityChanged(0, 4, 0)
+    assert not _of_type(rm.messages, RoundSealed)
 
 
 def test_incomplete_segments_do_not_count():
     """Segments of 2: domain x has 2 nodes, y and z one each. Only 1 replica is fillable."""
-    state = _make_state(_elastic(startup=0.2), segment=2)
+    state = _make_state(_rm(startup=0.2), segment=2)
     _seed(state, [_node(0, "x"), _node(1, "x"), _node(2, "y"), _node(3, "z")])
 
     _close(state, min_nodes=2, max_nodes=4)
@@ -180,7 +213,7 @@ def test_incomplete_segments_do_not_count():
 
 def test_incomplete_replacement_groups_do_not_count():
     """Groups of 2: only A is complete, so B and C are standby and 1 replica trains."""
-    state = _make_state(_elastic(startup=0.2), replacement_group_size=2)
+    state = _make_state(_rm(startup=0.2), replacement_group_size=2)
     _seed(state, [_node(i, group="AABC"[i]) for i in range(4)])
 
     _close(state, min_nodes=2, max_nodes=4)
@@ -192,7 +225,7 @@ def test_incomplete_replacement_groups_do_not_count():
 
 def test_unhealthy_replacement_group_does_not_count():
     """A group marked unhealthy is left out: its nodes can't fill the target."""
-    state = _make_state(_elastic(startup=0.2), replacement_group_size=2)
+    state = _make_state(_rm(startup=0.2), replacement_group_size=2)
     _seed(state, [_node(i, group="AABB"[i]) for i in range(4)])
     state._mark_replacement_group_unhealthy("B")
 
@@ -215,6 +248,99 @@ def test_without_elastic_rounds_train_min_nodes_and_write_no_seal():
     assert not state.store.check([round_seal_key(state.run_id, state._round)])
     assert state._last_round_seal is None
     assert {_rank_fields(state, slot)[3] for slot in range(1, 4)} == {2}
+
+
+# --- What the RM reports, and the EM's target ------------------------------------------
+
+
+def test_rm_reports_the_round_start_capacity_and_seal():
+    """Target 3, 5 nodes in tasks of 2 (T0 T0 T1 T1 T2): seals at 2 after the wait. T2 has
+    one node only, so it is surplus, not a hot spare."""
+    rm = _rm(replacement_group_size=2, replicas={"range": {"min": 1, "max": 3}}, startup=0.3, hot=1)
+    state = _make_state(rm, replacement_group_size=2)
+    groups = ["T0", "T0", "T1", "T1", "T2"]
+    _seed(state, [_node(i, group=groups[i]) for i in range(5)])
+
+    before = time.time()
+    _close(state, min_nodes=2, max_nodes=6)
+
+    started, capacity, sealed = rm.messages
+    assert (started.round, started.target, started.wait_seconds) == (0, 3, 0.3)
+    # Wall-clock time of the barrier's own deadline, which has passed.
+    assert before + 0.25 < started.deadline <= time.time()
+    # 5 nodes present, 2 complete tasks: 2 replicas fillable.
+    assert capacity == CapacityChanged(0, 5, 2)
+    assert (sealed.round, sealed.target, sealed.replicas, sealed.reason) == (
+        0,
+        3,
+        2,
+        ROUND_SEAL_DEADLINE,
+    )
+    assert sorted(sealed.active) == ["node0", "node1", "node2", "node3"]
+    assert (sealed.spares, sealed.surplus) == ((), ("node4",))
+
+
+def test_rm_splits_standby_into_hot_spares_and_surplus():
+    """1 replica trains; the other complete task is the hot spare, T1's lone node surplus."""
+    rm = _rm(replacement_group_size=2, replicas={"range": {"min": 1, "max": 1}}, hot=1)
+    state = _make_state(rm, replacement_group_size=2)
+    groups = ["T0", "T0", "T1", "T2", "T2"]  # T1 has one node only
+    _seed(state, [_node(i, group=groups[i]) for i in range(5)])
+
+    _close(state, min_nodes=2, max_nodes=6)
+
+    (sealed,) = _of_type(rm.messages, RoundSealed)
+    assert (sealed.replicas, sealed.reason) == (1, ROUND_SEAL_TARGET_MET)
+    active = set(sealed.active)
+    assert active in ({"node0", "node1"}, {"node3", "node4"})
+    spare_task = {"node3", "node4"} if active == {"node0", "node1"} else {"node0", "node1"}
+    assert set(sealed.spares) == spare_task
+    assert sealed.surplus == ("node2",)
+
+
+def test_target_set_during_the_round_is_used():
+    """Target 3 by default; the EM lowers it to 2 as the round starts, so 4 nodes seal at
+    once (target_met) instead of after the wait."""
+    rm = _rm(replicas={"range": {"min": 1, "max": 3}}, startup=1.5)
+    results = []
+
+    def on_message(message):
+        rm.messages.append(message)
+        if isinstance(message, RoundStarted):
+            results.append(rm.set_round_target(message.round, 2))
+
+    rm.set_listener(on_message)
+    state = _make_state(rm)
+    _seed(state, [_node(i) for i in range(4)])
+
+    start = time.monotonic()
+    _close(state, min_nodes=2, max_nodes=6)
+
+    assert time.monotonic() - start < 1.0
+    seal = _seal(state)
+    assert (seal.reason, seal.target_replicas, seal.replicas) == (ROUND_SEAL_TARGET_MET, 2, 2)
+    assert results[0].result(timeout=0) is True
+
+
+def test_elastic_manager_target_2_sealed_at_1():
+    """The basic elastic case, with the EM thread: target max=2, 3 nodes, seals at 1."""
+    rm = RendezvousManager(_config(startup=0.3), None)
+    em = ElasticManager(rm.config, rm)
+    state = _make_state(rm)
+    _seed(state, [_node(i) for i in range(3)])
+    em.start()
+    try:
+        _close(state, min_nodes=2, max_nodes=5)
+        deadline = time.monotonic() + 2.0
+        while em.last_sealed is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        em.stop()
+
+    sealed = em.last_sealed
+    assert (sealed.target, sealed.replicas, sealed.reason) == (2, 1, ROUND_SEAL_DEADLINE)
+    assert len(sealed.active) == 2 and len(sealed.surplus) == 1
+    assert em.last_capacity == CapacityChanged(0, 3, 1)
 
 
 # --- Participants ----------------------------------------------------------------------
@@ -276,71 +402,6 @@ def test_unassigned_rank_value_carries_no_world_size():
         7,
         None,
     )
-
-
-# --- Config ----------------------------------------------------------------------------
-
-
-def test_config_from_rdzv_configs():
-    assert elastic_round_config_from_rdzv_configs({"segment": 4}) is None
-    config = elastic_round_config_from_rdzv_configs(
-        {
-            "replica_nodes": "16",
-            "min_replicas": "1",
-            "max_replicas": "3",
-            "wait_startup": "900",
-            "wait_recovery": "300",
-        }
-    )
-    assert config == ElasticRoundConfig(16, 1, 3, 900.0, 300.0)
-    assert (config.wait_seconds(0), config.wait_seconds(1), config.wait_seconds(5)) == (
-        900.0,
-        300.0,
-        300.0,
-    )
-
-
-def test_config_needs_all_keys():
-    with pytest.raises(ValueError, match="missing"):
-        elastic_round_config_from_rdzv_configs({"replica_nodes": 16, "max_replicas": 3})
-
-
-def _validate(config, min_nodes=16, max_nodes=64, segment=4, group=16, join_timeout=1000.0):
-    config.validate(min_nodes, max_nodes, segment, group, join_timeout)
-
-
-def test_config_validate_accepts_a_good_config():
-    _validate(_elastic(replica_nodes=16, min_replicas=1, max_replicas=3, startup=900, recovery=300))
-
-
-@pytest.mark.parametrize(
-    "config, kwargs, match",
-    [
-        pytest.param(_elastic(replica_nodes=0), {}, "at least 1", id="no_nodes"),
-        pytest.param(_elastic(16, 2, 1), {}, "min_replicas", id="min_above_max"),
-        pytest.param(_elastic(16, 1, 3), {"segment": 6}, "multiple of segment", id="segment"),
-        pytest.param(
-            _elastic(16, 1, 3), {"group": 32}, "replacement_group_size", id="replacement_group"
-        ),
-        pytest.param(_elastic(16, 1, 3), {"min_nodes": 32}, "minimum number", id="min_nodes"),
-        pytest.param(_elastic(16, 1, 3), {"max_nodes": 40}, "maximum number", id="max_nodes"),
-        pytest.param(
-            _elastic(16, 1, 3, startup=1000), {}, "wait_startup", id="startup_wait_too_long"
-        ),
-        pytest.param(_elastic(16, 1, 3, recovery=-1), {}, "wait_recovery", id="negative_wait"),
-    ],
-)
-def test_config_validate_rejects(config, kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _validate(config, **kwargs)
-
-
-def test_handler_rejects_an_elastic_config_that_does_not_fit():
-    # min_nodes 4 != min_replicas 1 * replica_nodes 2
-    with pytest.raises(ValueError, match="minimum number of nodes"):
-        FtRendezvousBarrierHandler.from_backend(
-            "elastic_handler", HashStore(), None, min_nodes=4, max_nodes=8, elastic=_elastic()
-        )
 
 
 def test_round_seal_round_trips():

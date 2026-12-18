@@ -15,7 +15,7 @@ import pytest
 from nvidia_resiliency_ext.fault_tolerance import control_supervisor, job_controller, launcher
 from nvidia_resiliency_ext.fault_tolerance.child_process import spawn_child
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
-from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import ElasticRoundConfig
+from nvidia_resiliency_ext.fault_tolerance.elasticity import ElasticityConfig, RendezvousManager
 from nvidia_resiliency_ext.shared_utils import telemetry
 
 
@@ -375,9 +375,15 @@ def test_controller_and_agent_use_the_same_effective_segment(options, expected_s
     assert agent_config.rdzv_configs["segment"] == expected_segment
 
 
-_ELASTIC_RDZV_CONF = (
-    "replica_nodes=2,min_replicas=1,max_replicas=2,wait_startup=60,wait_recovery=30"
-)
+def _elasticity_config_file(tmp_path, min_replicas=1):
+    path = tmp_path / "elasticity.json"
+    config = {
+        "replica_nodes": 2,
+        "replicas": {"range": {"min": min_replicas, "max": 2}},
+        "wait": {"startup": 60, "recovery": 30},
+    }
+    path.write_text(json.dumps({"elasticity": config}))
+    return str(path)
 
 
 def _run_loop_with_state_mock(args):
@@ -395,28 +401,41 @@ def _run_loop_with_state_mock(args):
     return state_type
 
 
-@pytest.mark.parametrize(
-    "options,expected",
-    [
-        ([], None),
-        (
-            ["--nnodes=2:5", f"--rdzv-conf={_ELASTIC_RDZV_CONF}"],
-            ElasticRoundConfig(2, 1, 2, 60.0, 30.0),
-        ),
-    ],
-)
-def test_control_rendezvous_loop_passes_the_elastic_config(options, expected):
-    state_type = _run_loop_with_state_mock(_args(*options))
-    assert state_type.call_args.kwargs["elastic"] == expected
+def test_control_rendezvous_loop_without_elasticity_creates_no_managers():
+    with (
+        patch.object(job_controller, "ElasticManager") as em_type,
+        patch.object(job_controller, "cluster_manager_from_env") as cm_from_env,
+    ):
+        state_type = _run_loop_with_state_mock(_args())
+    assert state_type.call_args.kwargs["rendezvous_manager"] is None
+    em_type.assert_not_called()
+    cm_from_env.assert_not_called()
 
 
-def test_control_rendezvous_loop_rejects_an_elastic_config_that_does_not_fit():
-    # min_nodes 2 != min_replicas 2 * replica_nodes 2
+def test_control_rendezvous_loop_runs_the_managers_with_an_elasticity_config(tmp_path):
+    args = _args("--nnodes=2:5", f"--ft-elasticity-config={_elasticity_config_file(tmp_path)}")
+    cluster_manager = MagicMock()
+    with (
+        patch.object(job_controller, "ElasticManager") as em_type,
+        patch.object(job_controller, "cluster_manager_from_env", return_value=cluster_manager),
+    ):
+        state_type = _run_loop_with_state_mock(args)
+
+    rm = state_type.call_args.kwargs["rendezvous_manager"]
+    assert isinstance(rm, RendezvousManager)
+    assert rm.config == ElasticityConfig.load(_elasticity_config_file(tmp_path))
+    em_type.assert_called_once_with(rm.config, rm, cluster_manager)
+    em_type.return_value.start.assert_called_once()
+    em_type.return_value.stop.assert_called_once()
+
+
+def test_control_rendezvous_loop_rejects_an_elastic_config_that_does_not_fit(tmp_path):
+    # min_nodes 2 != min replicas 2 * replica_nodes 2
     args = _args(
         "--nnodes=2:5",
-        f"--rdzv-conf={_ELASTIC_RDZV_CONF.replace('min_replicas=1', 'min_replicas=2')}",
+        f"--ft-elasticity-config={_elasticity_config_file(tmp_path, min_replicas=2)}",
     )
-    with pytest.raises(ValueError, match="minimum number of nodes"):
+    with pytest.raises(ValueError, match="must equal the smallest size"):
         _run_loop_with_state_mock(args)
 
 
@@ -429,7 +448,7 @@ def test_control_rendezvous_loop_wires_attribution_to_barrier_state(tmp_path):
         local_addr=None,
         ft_per_cycle_applog_prefix=str(tmp_path / "train.log"),
     )
-    ft_cfg = SimpleNamespace(segment=None)
+    ft_cfg = SimpleNamespace(segment=None, elasticity_config=None)
     attribution_service = MagicMock()
     services = job_controller.ControllerResources(attribution_service=attribution_service)
     stop_event = threading.Event()
@@ -572,7 +591,7 @@ def test_control_rendezvous_loop_publishes_cycle_infos_to_the_analyzer(with_anal
     ):
         job_controller._run_control_rendezvous_loop(
             args,
-            SimpleNamespace(segment=None),
+            SimpleNamespace(segment=None, elasticity_config=None),
             store=object(),
             services=job_controller.ControllerResources(),
             stop_event=threading.Event(),
