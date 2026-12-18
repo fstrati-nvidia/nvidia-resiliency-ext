@@ -6,6 +6,7 @@
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +15,7 @@ from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
 from nvidia_resiliency_ext.fault_tolerance.elasticity import (
     ElasticityConfig,
     ElasticityConfigError,
+    ElasticWorkerArgs,
     GrowConfig,
     ReplicaSizes,
     SizeOverrides,
@@ -233,6 +235,51 @@ def test_train_args_per_size():
         cfg.train_args(base, 5)
 
 
+def test_replicas_for_nodes():
+    cfg = _config(replicas={"list": [1, 3]})
+    assert cfg.replicas_for_nodes(4) == 1
+    assert cfg.replicas_for_nodes(12) == 3
+    # 2 replicas isn't allowed; 6 nodes isn't whole replicas; 0 is below the smallest size.
+    for nodes in (8, 6, 0):
+        with pytest.raises(ElasticityConfigError, match="same elasticity config"):
+            cfg.replicas_for_nodes(nodes)
+
+
+# The worker arguments as the launcher builds them: its own (-u, the script, --local-rank), then
+# the training script's, which here start with a positional argument.
+LAUNCH_ARGS = ["-u", "wrapper.py", "--local-rank=%local_rank%", "pretrain.py", "--bf16", "--n", "3"]
+
+
+def test_worker_args_get_the_overrides_of_the_rounds_size():
+    cfg = _config(overrides={1: {"train": {"--n": 1, "--bf16": None}}, 2: {"train": {"--n": 2}}})
+    worker_args = ElasticWorkerArgs(cfg, train_args_start=3)
+
+    launcher_args = LAUNCH_ARGS[:3]
+    assert worker_args.for_round(LAUNCH_ARGS, 4) == (1, launcher_args + ["pretrain.py", "--n", "1"])
+    assert worker_args.for_round(LAUNCH_ARGS, 8) == (
+        2,
+        launcher_args + ["pretrain.py", "--bf16", "--n", "2"],
+    )
+    # No override for 3 replicas: the launch arguments as they are.
+    assert worker_args.for_round(LAUNCH_ARGS, 12) == (3, LAUNCH_ARGS)
+    with pytest.raises(ElasticityConfigError, match="not an allowed size"):
+        worker_args.for_round(LAUNCH_ARGS, 6)
+
+
+def test_worker_args_leave_the_launchers_own_arguments():
+    """An override of a flag the launcher also passes changes only the training script's."""
+    cfg = _config(overrides={1: {"train": {"--local-rank": None}}})
+    assert ElasticWorkerArgs(cfg, train_args_start=3).for_round(LAUNCH_ARGS, 4) == (
+        1,
+        LAUNCH_ARGS,
+    )
+    cfg = _config(overrides={1: {"train": {"--n": None}}})
+    # Merging the whole list instead would take pretrain.py for a value of --local-rank; here it
+    # is the training script's first argument, and stays.
+    _, args = ElasticWorkerArgs(cfg, train_args_start=3).for_round(LAUNCH_ARGS, 4)
+    assert args == LAUNCH_ARGS[:5]
+
+
 # --- Launcher ---------------------------------------------------------------------------------
 
 
@@ -289,6 +336,43 @@ def test_launcher_check_uses_the_effective_join_timeout(tmp_path):
     # Without join_timeout in --rdzv-conf, the default (300 s) is below wait.startup (900 s).
     with pytest.raises(ElasticityConfigError, match="join timeout"):
         _check(tmp_path, FULL_JSON, rdzv_configs={})
+
+
+SMALL_JSON = json.dumps(
+    {
+        "elasticity": {
+            "replica_nodes": 1,
+            "replicas": {"range": {"min": 1, "max": 2}},
+            "wait": {"startup": 10, "recovery": 10},
+            "overrides": {"1": {"train": {"--n": 1}}},
+        }
+    }
+)
+
+
+def _launch_config(cli_args):
+    args = launcher.get_args_parser().parse_args(cli_args)
+    with patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}):
+        return launcher.config_from_args(args)
+
+
+def test_launch_config_has_the_elastic_worker_args(tmp_path):
+    path = _write(tmp_path, SMALL_JSON)
+    config, _, cmd_args = _launch_config(
+        ["--nnodes=1:3", f"--ft-elasticity-config={path}", "train.py", "--n", "2"]
+    )
+
+    worker_args = config.elastic_worker_args
+    assert worker_args.config.replicas.allowed == (1, 2)
+    # The training script's arguments are the last ones.
+    assert cmd_args[worker_args.train_args_start :] == ["--n", "2"]
+    assert worker_args.for_round(cmd_args, 1) == (1, cmd_args[:-1] + ["1"])
+    assert worker_args.for_round(cmd_args, 2) == (2, cmd_args)
+
+
+def test_launch_config_without_elasticity_has_no_worker_args():
+    config, _, _ = _launch_config(["--nnodes=1:3", "train.py", "--n", "2"])
+    assert config.elastic_worker_args is None
 
 
 def test_launcher_check_uses_the_array_task_size(tmp_path, monkeypatch):

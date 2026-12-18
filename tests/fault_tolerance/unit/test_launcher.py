@@ -43,6 +43,11 @@ from nvidia_resiliency_ext.fault_tolerance.data import (
     TimeoutKind,
     TimeoutStopMsg,
 )
+from nvidia_resiliency_ext.fault_tolerance.elasticity import (
+    ElasticityConfig,
+    ElasticityConfigError,
+    ElasticWorkerArgs,
+)
 from nvidia_resiliency_ext.fault_tolerance.launcher import UnhealthyNodeException
 from nvidia_resiliency_ext.fault_tolerance.utils import (
     DEFAULT_NO_RESTART_EXIT_CODE,
@@ -1666,6 +1671,7 @@ def _make_launch_agent_config(**overrides):
         restart_policy="any-failed",
         rank_monitors={},
         log_server_address=None,
+        elastic_worker_args=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -2244,6 +2250,7 @@ class TestCycleTelemetry:
         agent._launch_budget_attrs.return_value = {}
         agent._current_cycle_info_path.return_value = None
         agent._log_line_prefix_template = None
+        agent._elastic_worker_args = None
         group = agent._worker_group
         group.spec.rdzv_handler.get_run_id.return_value = "rdzv"
         group.spec.role = "trainer"
@@ -2301,6 +2308,69 @@ class TestCycleTelemetry:
         agent._send_cycle_to_rank_monitors.assert_called_once_with(4)
         # The launcher runs workers in cycle 4, so it reports how cycle 4 ends.
         assert agent._workers_cycle == 4
+
+    # --- Elastic rounds: per-size worker arguments ---
+
+    LAUNCH_ARGS = ("-u", "train.py", "--gbs", "64", "--instances", "2")
+
+    def _start_elastic_workers(self, elastic_worker_args, group_world_size=2):
+        """Start one worker (global world size 8) in round 3; return the start_processes mock."""
+        agent, group = self._make_worker_agent()
+        agent._elastic_worker_args = elastic_worker_args
+        agent._get_global_cycle_number.return_value = 3
+        group.spec.args = self.LAUNCH_ARGS
+        group.group_world_size = group_world_size
+        group.group_rank = 0
+        group.workers = [MagicMock(local_rank=0, world_size=8)]
+        with (
+            patch.object(launcher, "start_processes") as start,
+            patch.object(launcher, "record_profiling_event"),
+            patch.object(telemetry, "get_inherited_resource_attributes", return_value=""),
+            patch.object(telemetry, "extend_otel_resource_attributes", return_value=""),
+        ):
+            start.return_value.pids.return_value = {}
+            launcher.LocalElasticAgent._start_workers(agent, group)
+        return start
+
+    @staticmethod
+    def _elastic_worker_args():
+        """Replicas of 1 node, 1 or 2 of them; at 1 replica, half the batch and 1 instance."""
+        config = ElasticityConfig.from_dict(
+            {
+                "replica_nodes": 1,
+                "replicas": {"list": [1, 2]},
+                "overrides": {"1": {"train": {"--gbs": 32, "--instances": 1}}},
+            }
+        )
+        return ElasticWorkerArgs(config, train_args_start=2)
+
+    def test_fixed_size_workers_get_the_launch_arguments(self):
+        start = self._start_elastic_workers(None)
+        assert start.call_args.kwargs["args"] == {0: self.LAUNCH_ARGS}
+        env = start.call_args.kwargs["envs"][0]
+        assert not [name for name in env if name.startswith("NVRX_ELASTIC_")]
+
+    @pytest.mark.parametrize(
+        ("nodes", "train_args"),
+        [
+            pytest.param(1, ("--gbs", "32", "--instances", "1"), id="override"),
+            pytest.param(2, ("--gbs", "64", "--instances", "2"), id="no_override"),
+        ],
+    )
+    def test_elastic_workers_get_the_arguments_of_the_rounds_size(self, nodes, train_args):
+        start = self._start_elastic_workers(self._elastic_worker_args(), group_world_size=nodes)
+        assert start.call_args.kwargs["args"] == {0: ("-u", "train.py") + train_args}
+        env = start.call_args.kwargs["envs"][0]
+        assert env["NVRX_ELASTIC_REPLICAS"] == str(nodes)
+        assert [name for name in env if name.startswith("NVRX_ELASTIC_")] == [
+            "NVRX_ELASTIC_REPLICAS"
+        ]
+        # The round is in the torchelastic variable.
+        assert env["TORCHELASTIC_RESTART_COUNT"] == "3"
+
+    def test_elastic_round_of_a_size_not_allowed_starts_no_workers(self):
+        with pytest.raises(ElasticityConfigError, match="not an allowed size"):
+            self._start_elastic_workers(self._elastic_worker_args(), group_world_size=3)
 
 
 def _end_report_agent(cycle_info_dir="/cycle_infos"):

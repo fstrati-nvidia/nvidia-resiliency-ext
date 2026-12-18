@@ -30,7 +30,9 @@ The user writes it as an ``"elasticity"`` object in a JSON file and passes the f
   or ``list`` (for example ``[1, 2, 4, 6]``).
 - ``spares.hot``: hot spares, in array tasks.
 - ``wait`` and ``grow``: times in seconds; ``grow.stability_window`` is optional.
-- ``overrides``: per replica count, training arguments merged over the base ones.
+- ``overrides``: per replica count, training arguments merged over the base ones. Every launcher
+  applies them when it starts its workers, for the size the round sealed at
+  (``ElasticWorkerArgs``).
 
 Only ``replica_nodes`` and ``replicas`` are required. Loading checks the structure and the values
 on their own; ``ElasticityConfig.validate_for_launch`` checks them against the launcher settings.
@@ -327,6 +329,43 @@ class ElasticityConfig:
     def all_train_args(self, base_args: Sequence[str]) -> Dict[int, List[str]]:
         """Return the training arguments of every allowed size, so each is checked at startup."""
         return {n: self.train_args(base_args, n) for n in self.replicas.allowed}
+
+    def replicas_for_nodes(self, nodes: int) -> int:
+        """Return how many replicas a round's ``nodes`` training nodes make up.
+
+        Raises:
+            ElasticityConfigError: if that isn't an allowed size. Rounds seal only at allowed
+                sizes, so the job-controller then has a different config than this one.
+        """
+        _require(
+            nodes % self.replica_nodes == 0 and nodes // self.replica_nodes in self.replicas,
+            f"{nodes} training nodes is not an allowed size: replicas "
+            f"{list(self.replicas.allowed)} of {self.replica_nodes} nodes. Do all nodes read the "
+            "same elasticity config?",
+        )
+        return nodes // self.replica_nodes
+
+
+@dataclass(frozen=True)
+class ElasticWorkerArgs:
+    """Each round's worker arguments: the launcher's, with the overrides for the round's size.
+
+    Every launcher loads the elasticity config at startup, and finds a round's size from its
+    number of training nodes, so the overrides need no other source.
+    """
+
+    config: ElasticityConfig
+    # The worker arguments from this index on are the training script's, which the overrides
+    # change. The ones before it are the launcher's (e.g. ``-u train.py``), which they don't.
+    train_args_start: int
+
+    def for_round(self, args: Sequence[str], nodes: int) -> Tuple[int, List[str]]:
+        """Return (replicas, worker arguments) for a round of ``nodes`` training nodes."""
+        replicas = self.config.replicas_for_nodes(nodes)
+        launcher_args = list(args[: self.train_args_start])
+        return replicas, launcher_args + self.config.train_args(
+            args[self.train_args_start :], replicas
+        )
 
 
 def _parse_overrides(data: Any) -> Dict[int, SizeOverrides]:

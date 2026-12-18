@@ -9,6 +9,7 @@ from .cluster_manager_process import ClusterManagerProcess
 from .config import (
     ElasticityConfig,
     ElasticityConfigError,
+    ElasticWorkerArgs,
     GrowConfig,
     ReplicaSizes,
     SizeOverrides,
@@ -28,6 +29,7 @@ __all__ = [
     "ElasticManager",
     "ElasticityConfig",
     "ElasticityConfigError",
+    "ElasticWorkerArgs",
     "GrowConfig",
     "Observation",
     "ProbeResult",

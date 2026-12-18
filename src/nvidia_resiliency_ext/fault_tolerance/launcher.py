@@ -38,7 +38,7 @@ import warnings
 from argparse import REMAINDER, ArgumentParser
 from dataclasses import dataclass, field
 from string import Template
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Type, Union
 
 import torch
 from torch.distributed.argparse_util import check_env, env
@@ -113,7 +113,7 @@ from nvidia_resiliency_ext.fault_tolerance.data import (
     TimeoutStopMsg,
     UpdateConfigMsg,
 )
-from nvidia_resiliency_ext.fault_tolerance.elasticity import ElasticityConfig
+from nvidia_resiliency_ext.fault_tolerance.elasticity import ElasticityConfig, ElasticWorkerArgs
 from nvidia_resiliency_ext.fault_tolerance.launcher_error_reporting import launcher_error_reporter
 from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import PipeBasedLogsSpecs
 from nvidia_resiliency_ext.fault_tolerance.progress_tracker import TrainingProgressTracker
@@ -492,8 +492,11 @@ class LocalElasticAgent(SimpleElasticAgent):
         is_store_host: bool = False,
         rank_monitors: Optional[Dict[int, RankMonitorState]] = None,
         cycle_info_publisher: Optional[CycleInfoPublisher] = None,
+        elastic_worker_args: Optional[ElasticWorkerArgs] = None,
     ):
         super().__init__(spec, exit_barrier_timeout)
+        # Elastic rounds: each round's worker arguments get the overrides for its size.
+        self._elastic_worker_args = elastic_worker_args
         self._start_method = start_method
         self._pcontext: Optional[PContext] = None
         # c10d is registered to the FT handler; WorkerSpec exposes only the base type.
@@ -1551,6 +1554,30 @@ class LocalElasticAgent(SimpleElasticAgent):
 
         use_agent_store = spec.rdzv_handler.use_agent_store
 
+        base_args: Sequence[str] = spec.args
+        elastic_env: Dict[str, str] = {}
+        if self._elastic_worker_args is not None:
+            # The round's size: its training nodes, as replicas (raises if not an allowed size).
+            replicas, base_args = self._elastic_worker_args.for_round(
+                spec.args, worker_group.group_world_size
+            )
+            # The replicas are the one value the workers can't derive from the torchelastic
+            # variables (WORLD_SIZE, TORCHELASTIC_RESTART_COUNT for the round, ...).
+            elastic_env = {"NVRX_ELASTIC_REPLICAS": str(replicas)}
+            logger.info(
+                "Elasticity: round %s trains %s replica(s), %s nodes",
+                restart_count,
+                replicas,
+                worker_group.group_world_size,
+            )
+            # The same on every node; one node logs them in full.
+            logger.log(
+                logging.INFO if worker_group.group_rank == 0 else logging.DEBUG,
+                "Elasticity: worker arguments at %s replica(s): %s",
+                replicas,
+                base_args,
+            )
+
         args: Dict[int, Tuple] = {}
         envs: Dict[int, Dict[str, str]] = {}
         log_line_prefixes: Optional[Dict[int, str]] = {} if self._log_line_prefix_template else None
@@ -1598,6 +1625,7 @@ class LocalElasticAgent(SimpleElasticAgent):
                 FT_RANK_MONITOR_IPC_SOCKET_ENV_VAR: self.get_rank_mon_socket_path(local_rank),
             }
             worker_env.update(cohort_env)
+            worker_env.update(elastic_env)
             if current_cycle_info_path is not None:
                 worker_env["NVRX_CURRENT_CYCLE_INFO"] = current_cycle_info_path
             if "OMP_NUM_THREADS" in os.environ:
@@ -1612,7 +1640,7 @@ class LocalElasticAgent(SimpleElasticAgent):
                 log_line_prefixes[local_rank] = log_line_prefix
 
             envs[local_rank] = worker_env
-            worker_args = list(spec.args)
+            worker_args = list(base_args)
             worker_args = macros.substitute(worker_args, str(local_rank))
             args[local_rank] = tuple(worker_args)
 
@@ -1995,6 +2023,8 @@ class LaunchConfig:
     # gRPC log server this launcher sends its logs to; it also takes the cycle records.
     log_server_address: Optional[str] = None
     is_control_host_agent: bool = False
+    # Elastic rounds (--ft-elasticity-config): the per-size worker arguments. None: fixed size.
+    elastic_worker_args: Optional[ElasticWorkerArgs] = None
 
     def __post_init__(self):
         default_rendezvous_timeouts(self.rdzv_configs, legacy_timeout=self.rdzv_timeout)
@@ -2207,6 +2237,7 @@ def launch_agent(
         is_store_host=is_store_host,
         rank_monitors=config.rank_monitors,  # Pass pre-created rank monitors
         cycle_info_publisher=cycle_info_publisher,
+        elastic_worker_args=config.elastic_worker_args,
     )
 
     # Set agent reference in rendezvous handler for callbacks
@@ -3603,8 +3634,9 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
     # Ft_launcher runs homogeneous workers (same role, same nproc_per_node), so the fast
     # path is correct. Users can override by setting TORCH_ELASTIC_WORKER_IDENTICAL=0.
     # When identical=1, PyTorch uses the rendezvous (rank, world_size) directly; the barrier
-    # handler must return world_size = min_nodes (active participants), not total_participants,
-    # so that WORLD_SIZE = min_nodes * nproc_per_node (e.g. 32*4=128) and not (active+standby)*4.
+    # handler must return world_size = the active participants (min_nodes, or the sealed size of
+    # an elastic round), not total_participants, so that WORLD_SIZE = active * nproc_per_node
+    # (e.g. 32*4=128) and not (active+standby)*4.
     if "TORCH_ELASTIC_WORKER_IDENTICAL" not in os.environ:
         os.environ["TORCH_ELASTIC_WORKER_IDENTICAL"] = "1"
 
@@ -3645,8 +3677,9 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
     # Pass segment-related configs to rendezvous config
     rdzv_configs['segment'] = fault_tol_cfg.segment
 
-    # Checked here, on every node, so a bad config stops the launch early. Rounds don't use it yet.
-    _check_elasticity_config(args, fault_tol_cfg, min_nodes, max_nodes, rdzv_configs)
+    # Checked here, on every node, so a bad config stops the launch early. Each round's worker
+    # arguments then get its overrides (below).
+    elasticity = _check_elasticity_config(args, fault_tol_cfg, min_nodes, max_nodes, rdzv_configs)
 
     # Pass NIC health check configs to rendezvous config
     rdzv_configs['enable_nic_healthcheck'] = fault_tol_cfg.enable_nic_healthcheck
@@ -3862,6 +3895,9 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
             cmd = args.training_script
     if not use_env:
         cmd_args.append(f"--local-rank={macros.local_rank}")
+    if elasticity is not None:
+        # The overrides change only the training script's arguments, which come last.
+        config.elastic_worker_args = ElasticWorkerArgs(elasticity, train_args_start=len(cmd_args))
     cmd_args.extend(args.training_script_args)
 
     return config, cmd, cmd_args
