@@ -80,11 +80,18 @@ from .data import WorkloadAction
 from .ipc_connector import IpcConnector
 from .launcher import FT_LAUNCHER_IPC_SOCKET, UnhealthyNodeException, get_node_health_check
 from .rdzv_utils import (
+    ROUND_SEAL_DEADLINE,
+    ROUND_SEAL_TARGET_MET,
+    ElasticRoundConfig,
     RoundMembership,
+    RoundSeal,
+    elastic_round_config_from_rdzv_configs,
     encode_round_membership,
+    encode_round_seal,
     rendezvous_store_prefix,
     round_done_key,
     round_membership_key,
+    round_seal_key,
     shutdown_key,
 )
 from .segment_health_check import get_segment_health_check
@@ -240,6 +247,8 @@ class RendezvousSettings:
             when a standby node becomes active.
         segment_health_check_dir:
             Shared directory containing segment health decision artifacts.
+        elastic:
+            Elastic round sizes and waits. None trains min_nodes in every round.
     """
 
     run_id: str
@@ -252,6 +261,7 @@ class RendezvousSettings:
     replacement_group_size: Optional[int] = None
     nproc_per_node: int = 1  # Default to 1 if not specified
     segment_health_check_dir: Optional[str] = None
+    elastic: Optional[ElasticRoundConfig] = None
 
 
 @dataclass(eq=True, order=True, frozen=True)
@@ -612,6 +622,9 @@ class _RendezvousBarrierState:
             detection latency. Higher values reduce store load but increase latency.
         cycle_log_prefix: Base per-cycle application log path used by the
             rendezvous host to submit cycle logs for attribution.
+        elastic: Elastic round sizes and waits. When set, the store host seals each
+            round at a whole number of replicas, between min and max, instead of at
+            min_nodes. None keeps the fixed size min_nodes.
 
     This design trades some synchronization guarantees for better fault tolerance
     and operational flexibility in production environments.
@@ -628,6 +641,7 @@ class _RendezvousBarrierState:
         replacement_group_size: Optional[int] = None,
         stale_check_interval: float = 10.0,
         cycle_log_prefix: Optional[str] = None,
+        elastic: Optional[ElasticRoundConfig] = None,
     ):
         self.store = store
         self.run_id = run_id
@@ -637,6 +651,12 @@ class _RendezvousBarrierState:
         self.segment = segment
         self.replacement_group_size = replacement_group_size
         self.stale_check_interval = stale_check_interval
+        self.elastic = elastic
+        # Training nodes of the round this node last read its rank in (from the rank
+        # value), or None if the value has none (written by an older store host).
+        self._active_world_size: Optional[int] = None
+        # How the last round this store host closed sealed (elastic rounds only).
+        self._last_round_seal: Optional[RoundSeal] = None
         self._rendezvous_start_time = None
         self._last_stale_check_time = 0.0  # Track last stale round check time for rate limiting
 
@@ -845,6 +865,17 @@ class _RendezvousBarrierState:
         """
         # Treat segment=None as segment=1
         segment = self.segment if self.segment is not None else 1
+        return self._count_complete_segments(participants) >= world_size // segment
+
+    def _count_complete_segments(self, participants: List[Participant]) -> int:
+        """Return how many complete segments the participants form across their domains.
+
+        A domain contributes count // segment segments; segment=None counts every
+        participant as one segment. This is how many segments _assign_group_ranks can
+        give active ranks.
+        """
+        # Treat segment=None as segment=1
+        segment = self.segment if self.segment is not None else 1
 
         # Group by domain and count available complete segments.
         # Slot tombstones and incomplete replacement groups have already been excluded by the caller.
@@ -864,10 +895,44 @@ class _RendezvousBarrierState:
             domain_to_count = {"all": len(participants)}
 
         # Calculate total available complete segments across all domains
-        total_segments = sum(count // segment for count in domain_to_count.values())
-        required_segments = world_size // segment
+        return sum(count // segment for count in domain_to_count.values())
 
-        return total_segments >= required_segments
+    def _round_target_replicas(self) -> int:
+        """Return the number of replicas the current elastic round aims for.
+
+        The target is max_replicas for now; the elasticity manager will set it per round.
+        """
+        assert self.elastic is not None
+        return self.elastic.max_replicas
+
+    def _decide_round_seal(
+        self, participants: List[Participant], deadline_passed: bool
+    ) -> Optional[Tuple[int, int, str]]:
+        """Decide whether the current elastic round seals, and at how many replicas.
+
+        Args:
+            participants: Active candidates: present, healthy, in complete replacement
+                groups.
+            deadline_passed: Whether the round's wait has passed.
+
+        Returns:
+            (target_replicas, replicas, reason) if the round seals now, else None:
+              - the candidates fill the target: seal at the target (ROUND_SEAL_TARGET_MET);
+              - the wait has passed and they fill at least min_replicas: seal at the largest
+                number of replicas they fill (ROUND_SEAL_DEADLINE).
+        """
+        elastic = self.elastic
+        assert elastic is not None
+        segment = self.segment if self.segment is not None else 1
+        # replica_nodes is a multiple of segment (validated), so a whole number of replicas
+        # is always a whole number of segments.
+        fillable = self._count_complete_segments(participants) * segment // elastic.replica_nodes
+        target = self._round_target_replicas()
+        if fillable >= target:
+            return target, target, ROUND_SEAL_TARGET_MET
+        if deadline_passed and fillable >= elastic.min_replicas:
+            return target, fillable, ROUND_SEAL_DEADLINE
+        return None
 
     def _sort_rankable_participants(
         self,
@@ -1216,20 +1281,51 @@ class _RendezvousBarrierState:
             return -1
 
     @staticmethod
-    def _rank_payload(rank: int, total_participants: int) -> Dict[str, int]:
-        return {"rank": rank, "total": total_participants}
+    def _rank_payload(
+        rank: int, total_participants: int, world_size: Optional[int] = None
+    ) -> Dict[str, int]:
+        payload = {"rank": rank, "total": total_participants}
+        if world_size is not None:
+            # Training nodes of the round: ranks below it are active.
+            payload["world"] = world_size
+        return payload
 
     @classmethod
-    def _pack_rank_value(cls, rank: int, total_participants: int, round_id: int) -> bytes:
+    def _pack_rank_value(
+        cls,
+        rank: int,
+        total_participants: int,
+        round_id: int,
+        world_size: Optional[int] = None,
+    ) -> bytes:
         return cls._store_value_to_bytes(
-            RendezvousStoreValue.pack(round_id, cls._rank_payload(rank, total_participants))
+            RendezvousStoreValue.pack(
+                round_id, cls._rank_payload(rank, total_participants, world_size)
+            )
         )
 
     @classmethod
     def _unpack_rank_value(cls, value: Union[str, bytes, bytearray]) -> Tuple[int, int, int]:
+        """Return (rank, total_participants, round_id) from a rank value."""
+        return cls._unpack_rank_fields(value)[:3]
+
+    @classmethod
+    def _unpack_rank_fields(
+        cls, value: Union[str, bytes, bytearray]
+    ) -> Tuple[int, int, int, Optional[int]]:
+        """Return (rank, total_participants, round_id, world_size) from a rank value.
+
+        world_size is None when the value has none (written by an older store host).
+        """
         round_id, payload = RendezvousStoreValue.unpack(cls._store_value_to_str(value))
         try:
-            return int(payload["rank"]), int(payload["total"]), round_id
+            world = payload.get("world")
+            return (
+                int(payload["rank"]),
+                int(payload["total"]),
+                round_id,
+                None if world is None else int(world),
+            )
         except (KeyError, TypeError, ValueError) as e:
             raise ValueError(f"Invalid rank payload: {e}")
 
@@ -1464,6 +1560,12 @@ class _RendezvousBarrierState:
         round_done_key=1.  All rank keys are written BEFORE round_done_key=1 is set, so
         any participant that sees round_done=1 in Step 3 can immediately read its rank.
 
+        Without elasticity, the round trains min_nodes. With elasticity (self.elastic), it
+        trains a whole number of replicas, decided by _decide_round_seal: the target as soon
+        as the candidates fill it, or, once the round's wait has passed, the largest number
+        they fill, if at least min_replicas. Otherwise it keeps waiting, up to the join
+        timeout. The seal is written to round_seal_key before the round is released.
+
         Raises:
             RendezvousClosedError: If shutdown is detected (too many unhealthy nodes).
             RendezvousTimeoutError: If the rendezvous join timeout is exceeded.
@@ -1477,6 +1579,13 @@ class _RendezvousBarrierState:
         mismatch_first_seen: Optional[float] = None
         close_gate = self._make_previous_active_last_call_gate(min_nodes, max_nodes)
         last_call_logged_deadline: Optional[float] = None
+        # Elastic rounds: after this time, the round seals at fewer replicas than the target.
+        # Measured from the round's start, like the join timeout.
+        seal_wait_seconds = 0.0
+        seal_deadline: Optional[float] = None
+        if self.elastic is not None:
+            seal_wait_seconds = self.elastic.wait_seconds(self._round)
+            seal_deadline = self._rendezvous_start_time + seal_wait_seconds
         if self._round > 0:
             self._request_terminal_attribution_for_round(self._round - 1)
 
@@ -1603,9 +1712,20 @@ class _RendezvousBarrierState:
                 self._split_by_complete_replacement_groups(current_round_participants)
             )
             check_start = time.monotonic()
-            constraint_satisfied = self._can_meet_segment_constraint(
-                complete_replacement_group_participants, min_nodes
-            )
+            seal_decision = None
+            if seal_deadline is None:
+                world_size = min_nodes
+                constraint_satisfied = self._can_meet_segment_constraint(
+                    complete_replacement_group_participants, min_nodes
+                )
+            else:
+                seal_decision = self._decide_round_seal(
+                    complete_replacement_group_participants,
+                    deadline_passed=check_start >= seal_deadline,
+                )
+                constraint_satisfied = seal_decision is not None
+                if seal_decision is not None:
+                    world_size = seal_decision[1] * self.elastic.replica_nodes
             check_elapsed = time.monotonic() - check_start
 
             if not constraint_satisfied:
@@ -1682,7 +1802,8 @@ class _RendezvousBarrierState:
             log.info(
                 f"[slot={self._slot}] [Step 2] Constraint ok: {len(current_round_participants)} "
                 f"participants{replacement_group_info}{unhealthy_replacement_group_info}, "
-                f"min={min_nodes} (fetch {fetch_elapsed*1000:.1f}ms, check {check_elapsed*1000:.1f}ms)"
+                f"min={min_nodes} world={world_size} "
+                f"(fetch {fetch_elapsed*1000:.1f}ms, check {check_elapsed*1000:.1f}ms)"
             )
             # Assign ranks BEFORE setting round_done=1 so Step 3 readers can get their rank
             # immediately without any additional waiting.
@@ -1690,13 +1811,28 @@ class _RendezvousBarrierState:
             # slots) so rank keys are written to the actual slot each participant
             # claimed. Selection buckets are derived from the present participants.
             self.assign_group_ranks(
-                min_nodes,
+                world_size,
                 max_nodes,
                 node_desc,
                 slot_participants=slot_participants,
                 active_candidate_participants=complete_replacement_group_participants,
                 standby_only_participants=incomplete_replacement_group_participants,
             )
+            if seal_decision is not None:
+                target_replicas, replicas, reason = seal_decision
+                self._record_round_seal(
+                    RoundSeal(
+                        target_replicas=target_replicas,
+                        replicas=replicas,
+                        active_nodes=world_size,
+                        standby_nodes=len(self._standby_node_addrs or ()),
+                        reason=reason,
+                        wait_seconds=seal_wait_seconds,
+                        sealed_after_seconds=round(
+                            time.monotonic() - self._rendezvous_start_time, 3
+                        ),
+                    )
+                )
             closed_round = self._round
             self.store.set(self.round_done_key, "1".encode('utf-8'))
             # Lets clients that do not join the rendezvous find each node's rank.
@@ -1708,6 +1844,27 @@ class _RendezvousBarrierState:
             # records the cycle before issuing the bounded attrsvc POST.
             self._submit_attribution_log_for_round(closed_round)
             return
+
+    def _record_round_seal(self, seal: RoundSeal) -> None:
+        """Keep and publish how the current elastic round sealed.
+
+        Written before the round is released, like the ranks, so a reader that sees the
+        round released finds the seal. Clients read it with ``rdzv_utils.parse_round_seal``.
+        """
+        self._last_round_seal = seal
+        self.store.set(round_seal_key(self.run_id, self._round), encode_round_seal(seal))
+        log.info(
+            "Round %s sealed (%s): %s of %s target replicas, %s active nodes, %s standby, "
+            "after %.1fs (wait %.1fs)",
+            self._round,
+            seal.reason,
+            seal.replicas,
+            seal.target_replicas,
+            seal.active_nodes,
+            seal.standby_nodes,
+            seal.sealed_after_seconds,
+            seal.wait_seconds,
+        )
 
     def _publish_round_membership(self, round_id: int) -> None:
         """Publish the active nodes and their group ranks the round was released with.
@@ -1842,9 +1999,12 @@ class _RendezvousBarrierState:
         round (e.g. same port reuse caused a stale slow read); treat as UNASSIGNED so the
         caller loops to the next round.
 
+        Also sets self._active_world_size to the round's training nodes from the rank
+        value, or None if the value has none.
+
         Returns:
             Tuple of (group_rank, total_participants). group_rank may be UNASSIGNED
-            (late comer), a stale-round sentinel, or >= min_nodes (standby); callers
+            (late comer), a stale-round sentinel, or >= the world size (standby); callers
             handle all non-active cases by looping.
 
         Raises:
@@ -1852,6 +2012,7 @@ class _RendezvousBarrierState:
             RendezvousTimeoutError: If the join timeout is exceeded.
             RuntimeError: If the rank value cannot be parsed.
         """
+        self._active_world_size = None
         while True:
             self._check_timeout_and_closure(node_desc)
 
@@ -1873,7 +2034,7 @@ class _RendezvousBarrierState:
 
         rank_value = self.store.get(rank_key)
         try:
-            rank, total, written_round = self._unpack_rank_value(rank_value)
+            rank, total, written_round, world_size = self._unpack_rank_fields(rank_value)
         except (ValueError, AttributeError) as e:
             raise RuntimeError(
                 f"[{node_desc}] Failed to parse rank value "
@@ -1890,7 +2051,17 @@ class _RendezvousBarrierState:
             )
             return GroupRankStatus.UNASSIGNED.value, 0
 
+        self._active_world_size = world_size
         return rank, total
+
+    @property
+    def active_world_size(self) -> Optional[int]:
+        """Training nodes of the round this node last read its rank in.
+
+        None if the rank value had none (written by an older store host); the world
+        size is then min_nodes.
+        """
+        return self._active_world_size
 
     def close_current_round_as_host(
         self,
@@ -1960,9 +2131,12 @@ class _RendezvousBarrierState:
             always the final assigned value with no additional waiting.
 
         After Step 3:
-          - Active rank (< min_nodes): return to launcher → start training workers.
-          - Standby rank (>= min_nodes) or UNASSIGNED (late comer): advance _round and
+          - Active rank (< world size): return to launcher → start training workers.
+          - Standby rank (>= world size) or UNASSIGNED (late comer): advance _round and
             loop back to Step 0 to wait for the next round.
+
+        The world size is the round's training nodes, from the rank value
+        (active_world_size): min_nodes, or the sealed size of an elastic round.
 
         Args:
             node_desc: Node descriptor for this participant
@@ -1974,7 +2148,7 @@ class _RendezvousBarrierState:
                 check in Step 2. Actual interval is adaptive by min_nodes (1s floor).
 
         Returns:
-            Tuple of (group_rank, total_participants) where group_rank < min_nodes.
+            Tuple of (group_rank, total_participants) where group_rank < world size.
         """
         cycle_attributes = None
         while True:
@@ -2136,8 +2310,11 @@ class _RendezvousBarrierState:
                 # The store host set round_done_key=1 only AFTER writing all rank keys, so
                 # any participant that sees round_done=1 can immediately read its rank.
                 rank, total_participants = self._wait_for_round_done(node_desc, rank_key)
+                world_size = (
+                    self._active_world_size if self._active_world_size is not None else min_nodes
+                )
 
-                if rank != GroupRankStatus.UNASSIGNED.value and rank < min_nodes:
+                if rank != GroupRankStatus.UNASSIGNED.value and rank < world_size:
                     # Active rank: return to launcher to start training workers.
                     rdzv_span.set_attributes(
                         {"nv.nvrx.ftl.group.rank": rank, "nv.nvrx.ftl.membership": "active"}
@@ -2145,7 +2322,7 @@ class _RendezvousBarrierState:
                     return rank, total_participants
 
                 # rank == UNASSIGNED: late comer that joined after the store host's snapshot.
-                # rank >= min_nodes: standby node — too many nodes for this round.
+                # rank >= world_size: standby node — too many nodes for this round.
                 # Both cases: advance to next round and wait at Step 0 for it to open.
                 if rank == GroupRankStatus.UNASSIGNED.value:
                     log.info(
@@ -2321,7 +2498,8 @@ class _RendezvousBarrierState:
         round_done=1 can immediately read its rank without waiting further.
 
         Args:
-            world_size: Target world size for training (number of active participants)
+            world_size: Target world size for training (number of active participants).
+                Written into each rank value, so nodes know which ranks are active.
             max_nodes: Target number of selected nodes (active + standby). Not a hard
                 cap: the slot space (and join_count) may transiently exceed it when
                 surplus nodes co-join; the surplus is simply not selected as active.
@@ -2376,6 +2554,7 @@ class _RendezvousBarrierState:
                     assigned_group_rank,
                     total_assigned,
                     self._round,
+                    world_size=world_size,
                 )
                 rank_keys.append(rank_key)
                 rank_values.append(rank_value)
@@ -2471,6 +2650,7 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
         attribution_enforce_stop: bool = False,
         cycle_log_prefix: Optional[str] = None,
         segment_health_check_dir: Optional[str] = None,
+        elastic: Optional[ElasticRoundConfig] = None,
     ):
         """Create a new :py:class:`FtRendezvousBarrierHandler`.
 
@@ -2507,6 +2687,8 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
                 Endpoint of the attribution service.
             attribution_enforce_stop:
                 Whether a STOP verdict ends the job. False observes and logs only.
+            elastic:
+                Elastic round sizes and waits. None trains min_nodes in every round.
         """
         # We associate each handler instance with a unique node descriptor.
         node = cls._node_desc_generator.generate(local_addr)
@@ -2522,6 +2704,7 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             replacement_group_size=replacement_group_size,
             nproc_per_node=nproc_per_node,
             segment_health_check_dir=segment_health_check_dir,
+            elastic=elastic,
         )
 
         return cls(
@@ -2579,6 +2762,14 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             settings.segment_health_check_dir
         ):
             raise ValueError("segment_health_check_dir must be an absolute path.")
+        if settings.elastic is not None:
+            settings.elastic.validate(
+                settings.min_nodes,
+                settings.max_nodes,
+                settings.segment,
+                settings.replacement_group_size,
+                settings.timeout.join.total_seconds(),
+            )
 
         self._this_node = node
         self._settings = settings
@@ -2594,6 +2785,7 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             settings.replacement_group_size,
             stale_check_interval=10.0,  # Check for stale rounds every 10 seconds
             cycle_log_prefix=cycle_log_prefix,
+            elastic=settings.elastic,
         )
         self._assigned_rank = None
         self._world_size = None
@@ -2865,12 +3057,15 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
         # Store the assigned rank and world size
         self._assigned_rank = group_rank
 
-        # World size for the training job is the number of *active* participants (min_nodes).
-        # perform_rendezvous() only returns with an active rank (< min_nodes); standby nodes
-        # loop inside perform_rendezvous() until they become active. All workers therefore
-        # see WORLD_SIZE = min_nodes * nproc_per_node (e.g. 32*4=128), not total_participants.
+        # World size for the training job is the number of *active* participants: the
+        # round's world size from the rank value (the sealed size of an elastic round), or
+        # min_nodes if the value has none. perform_rendezvous() only returns with an active
+        # rank (< world size); standby nodes loop inside perform_rendezvous() until they
+        # become active. All workers therefore see WORLD_SIZE = world size * nproc_per_node
+        # (e.g. 32*4=128), not total_participants.
         # This is required when TORCH_ELASTIC_WORKER_IDENTICAL=1.
-        self._world_size = self._settings.min_nodes
+        world_size = self._barrier_state.active_world_size
+        self._world_size = world_size if world_size is not None else self._settings.min_nodes
 
         log.info(f"Assigned active rank {group_rank} (round={self._barrier_state._round})")
 
@@ -2900,7 +3095,7 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
             world_size = self._world_size
             store = self._get_store()
 
-            # perform_rendezvous() only returns with an active rank (< min_nodes).
+            # perform_rendezvous() only returns with an active rank (< world size).
             # Standby nodes loop inside perform_rendezvous() until they become active.
             # Restore local_world_size for nodes that were previously standby (had 0 workers).
             assert (
@@ -3199,6 +3394,19 @@ def create_handler(
     |                            | default path /sys/class/infiniband/{nic}/ports/1/    |
     |                            | state).                                              |
     +----------------------------+------------------------------------------------------+
+    | replica_nodes,             | Elastic rounds; set all five or none. Each round     |
+    | min_replicas,              | trains a whole number of replicas of replica_nodes   |
+    | max_replicas,              | nodes. It seals at max_replicas as soon as the       |
+    | wait_startup,              | joined nodes fill them, or, after its wait, at the   |
+    | wait_recovery              | largest number they fill, if >= min_replicas. Round  |
+    |                            | 0 waits wait_startup seconds, later rounds           |
+    |                            | wait_recovery. min_nodes must equal min_replicas *   |
+    |                            | replica_nodes, max_nodes must be at least            |
+    |                            | max_replicas * replica_nodes, replica_nodes a        |
+    |                            | multiple of segment and of replacement_group_size,   |
+    |                            | and both waits below join_timeout. Defaults to None  |
+    |                            | (every round trains min_nodes).                      |
+    +----------------------------+------------------------------------------------------+
     """
     try:
         timeout = RendezvousTimeout(
@@ -3224,6 +3432,7 @@ def create_handler(
         )
         cycle_log_prefix = params.config.get('cycle_log_prefix', None)
         segment_health_check_dir = params.config.get('segment_health_check_dir', None)
+        elastic = elastic_round_config_from_rdzv_configs(params.config)
 
         return FtRendezvousBarrierHandler.from_backend(
             params.run_id,
@@ -3245,6 +3454,7 @@ def create_handler(
             attribution_enforce_stop=attribution_enforce_stop,
             cycle_log_prefix=cycle_log_prefix,
             segment_health_check_dir=segment_health_check_dir,
+            elastic=elastic,
         )
     except Exception as e:
         construct_and_record_rdzv_event(

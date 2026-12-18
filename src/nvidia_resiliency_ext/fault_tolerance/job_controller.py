@@ -50,6 +50,7 @@ from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
     _RendezvousBarrierState,
 )
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
+    elastic_round_config_from_rdzv_configs,
     rdzv_config_get_as_bool,
     rdzv_config_get_as_float,
 )
@@ -171,6 +172,9 @@ def _run_control_rendezvous_loop(
     replacement_group_size = _get_replacement_group_size(params)
     if replacement_group_size is not None and replacement_group_size < 1:
         raise ValueError("replacement_group_size must be a positive integer")
+    elastic = elastic_round_config_from_rdzv_configs(rdzv_configs)
+    if elastic is not None:
+        elastic.validate(min_nodes, max_nodes, ft_cfg.segment, replacement_group_size, join_timeout)
 
     state = _RendezvousBarrierState(
         store=store,
@@ -182,6 +186,7 @@ def _run_control_rendezvous_loop(
         segment=ft_cfg.segment,
         replacement_group_size=replacement_group_size,
         cycle_log_prefix=args.ft_per_cycle_applog_prefix,
+        elastic=elastic,
     )
     node = _NodeDescGenerator().generate(args.local_addr)
 

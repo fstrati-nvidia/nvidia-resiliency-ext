@@ -3205,6 +3205,8 @@ class HandlerProfilingTest(TestCase):
 
         barrier_state = MagicMock()
         barrier_state._round = 0
+        # The rank value had no world size: the handler falls back to min_nodes.
+        barrier_state.active_world_size = None
 
         def perform_rendezvous(node_desc, min_nodes, max_nodes, pre_join_hook=None):
             self.assertEqual(node_desc, handler._this_node)
@@ -3235,6 +3237,16 @@ class HandlerProfilingTest(TestCase):
         handler.handle_control_requests_from_rank.assert_called_once_with()
         self.assertEqual(handler._assigned_rank, 0)
         self.assertEqual(handler._world_size, settings.min_nodes)
+
+    def test_perform_rendezvous_uses_world_size_from_rank_value(self):
+        """An elastic round's sealed size, not min_nodes, becomes the world size."""
+        handler, _ = self._make_handler_with_pre_join_capture()
+        handler._barrier_state.active_world_size = 4
+
+        with patch.object(ft_rendezvous_barrier_module, "record_profiling_event"):
+            handler._perform_rendezvous()
+
+        self.assertEqual(handler._world_size, 4)
 
     def test_perform_rendezvous_records_health_check_completed_on_failure(self):
         """The health-check boundary is still logged when the check fails."""

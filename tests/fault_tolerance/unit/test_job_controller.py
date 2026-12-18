@@ -15,6 +15,7 @@ import pytest
 from nvidia_resiliency_ext.fault_tolerance import control_supervisor, job_controller, launcher
 from nvidia_resiliency_ext.fault_tolerance.child_process import spawn_child
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
+from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import ElasticRoundConfig
 from nvidia_resiliency_ext.shared_utils import telemetry
 
 
@@ -372,6 +373,51 @@ def test_controller_and_agent_use_the_same_effective_segment(options, expected_s
 
     assert state_type.call_args.kwargs["segment"] == expected_segment
     assert agent_config.rdzv_configs["segment"] == expected_segment
+
+
+_ELASTIC_RDZV_CONF = (
+    "replica_nodes=2,min_replicas=1,max_replicas=2,wait_startup=60,wait_recovery=30"
+)
+
+
+def _run_loop_with_state_mock(args):
+    state = MagicMock()
+    state.close_current_round_as_host.side_effect = job_controller.RendezvousClosedError("done")
+    state.get_shutdown_reason.return_value = job_controller.RDZV_SHUTDOWN_REASON_GRACEFUL
+    with patch.object(job_controller, "_RendezvousBarrierState", return_value=state) as state_type:
+        job_controller._run_control_rendezvous_loop(
+            args,
+            FaultToleranceConfig.from_args(args),
+            store=object(),
+            services=job_controller.ControllerResources(),
+            stop_event=threading.Event(),
+        )
+    return state_type
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], None),
+        (
+            ["--nnodes=2:5", f"--rdzv-conf={_ELASTIC_RDZV_CONF}"],
+            ElasticRoundConfig(2, 1, 2, 60.0, 30.0),
+        ),
+    ],
+)
+def test_control_rendezvous_loop_passes_the_elastic_config(options, expected):
+    state_type = _run_loop_with_state_mock(_args(*options))
+    assert state_type.call_args.kwargs["elastic"] == expected
+
+
+def test_control_rendezvous_loop_rejects_an_elastic_config_that_does_not_fit():
+    # min_nodes 2 != min_replicas 2 * replica_nodes 2
+    args = _args(
+        "--nnodes=2:5",
+        f"--rdzv-conf={_ELASTIC_RDZV_CONF.replace('min_replicas=1', 'min_replicas=2')}",
+    )
+    with pytest.raises(ValueError, match="minimum number of nodes"):
+        _run_loop_with_state_mock(args)
 
 
 def test_control_rendezvous_loop_wires_attribution_to_barrier_state(tmp_path):

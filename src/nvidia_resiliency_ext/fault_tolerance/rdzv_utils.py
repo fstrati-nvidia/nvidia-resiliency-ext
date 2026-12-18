@@ -74,6 +74,152 @@ def parse_round_membership(value: Union[bytes, str]) -> RoundMembership:
     return RoundMembership(active_nodes=nodes, active_ranks=ranks)
 
 
+def round_seal_key(run_id: str, round_id: int) -> str:
+    """Return the key that holds how an elastic round sealed.
+
+    The store host writes it before it releases the round, so a reader that sees the
+    round released finds it. Rounds without elasticity have no such key.
+    """
+    return f"{rendezvous_store_prefix(run_id)}:round_seal_{round_id}"
+
+
+# Why an elastic round sealed.
+ROUND_SEAL_TARGET_MET = "target_met"
+ROUND_SEAL_DEADLINE = "deadline"
+
+
+class RoundSeal(NamedTuple):
+    """How one elastic round sealed: the size it aimed for and the size it got."""
+
+    target_replicas: int
+    replicas: int
+    # Training nodes: replicas * replica_nodes.
+    active_nodes: int
+    # Nodes ranked but not training this round (hot spares and other leftovers).
+    standby_nodes: int
+    # ROUND_SEAL_TARGET_MET or ROUND_SEAL_DEADLINE.
+    reason: str
+    # The round's wait (its deadline), and when it sealed, both from the round's start.
+    wait_seconds: float
+    sealed_after_seconds: float
+
+
+def encode_round_seal(seal: RoundSeal) -> bytes:
+    """Encode a round seal for ``round_seal_key``.
+
+    Format rule: a field can be added without changing readers. Removing or changing a
+    field must keep ``parse_round_seal`` able to read the value.
+    """
+    return json.dumps(seal._asdict(), separators=(",", ":")).encode("utf-8")
+
+
+def parse_round_seal(value: Union[bytes, str]) -> RoundSeal:
+    """Parse a ``round_seal_key`` value written by ``encode_round_seal``."""
+    data = json.loads(value)
+    return RoundSeal(**{field: data[field] for field in RoundSeal._fields})
+
+
+class ElasticRoundConfig(NamedTuple):
+    """Sizes and waits of elastic rounds, which train a whole number of replicas.
+
+    Each round aims for ``max_replicas``. It seals as soon as the joined nodes can fill
+    that many replicas, or, once its wait has passed, at the largest number of replicas
+    they can fill, if that is at least ``min_replicas``. Round 0 waits
+    ``startup_wait_seconds``; later rounds wait ``recovery_wait_seconds``.
+    """
+
+    replica_nodes: int
+    min_replicas: int
+    max_replicas: int
+    startup_wait_seconds: float
+    recovery_wait_seconds: float
+
+    def wait_seconds(self, round_id: int) -> float:
+        """Return how long round ``round_id`` waits for its target before sealing smaller."""
+        return self.startup_wait_seconds if round_id == 0 else self.recovery_wait_seconds
+
+    def validate(
+        self,
+        min_nodes: int,
+        max_nodes: int,
+        segment: Optional[int],
+        replacement_group_size: Optional[int],
+        join_timeout_seconds: float,
+    ) -> None:
+        """Raise ValueError if these sizes don't fit the rendezvous settings."""
+        if self.replica_nodes < 1:
+            raise ValueError(f"replica_nodes ({self.replica_nodes}) must be at least 1.")
+        if not 1 <= self.min_replicas <= self.max_replicas:
+            raise ValueError(
+                f"min_replicas ({self.min_replicas}) and max_replicas ({self.max_replicas}) "
+                f"must satisfy 1 <= min_replicas <= max_replicas."
+            )
+        # A replica is made of whole segments, so every allowed size is too.
+        for name, unit in (
+            ("segment", segment),
+            ("replacement_group_size", replacement_group_size),
+        ):
+            if unit is not None and self.replica_nodes % unit != 0:
+                raise ValueError(
+                    f"replica_nodes ({self.replica_nodes}) must be a multiple of {name} ({unit})."
+                )
+        if min_nodes != self.min_replicas * self.replica_nodes:
+            raise ValueError(
+                f"The minimum number of nodes ({min_nodes}) must equal "
+                f"min_replicas * replica_nodes ({self.min_replicas * self.replica_nodes})."
+            )
+        if max_nodes < self.max_replicas * self.replica_nodes:
+            raise ValueError(
+                f"The maximum number of nodes ({max_nodes}) must be at least "
+                f"max_replicas * replica_nodes ({self.max_replicas * self.replica_nodes})."
+            )
+        for name, wait in (
+            ("wait_startup", self.startup_wait_seconds),
+            ("wait_recovery", self.recovery_wait_seconds),
+        ):
+            if not 0 <= wait < join_timeout_seconds:
+                raise ValueError(
+                    f"{name} ({wait}s) must be at least 0 and less than the join timeout "
+                    f"({join_timeout_seconds}s)."
+                )
+
+
+# Rendezvous config keys of ElasticRoundConfig. All or none must be set.
+ELASTIC_ROUND_CONFIG_KEYS = (
+    "replica_nodes",
+    "min_replicas",
+    "max_replicas",
+    "wait_startup",
+    "wait_recovery",
+)
+
+
+def elastic_round_config_from_rdzv_configs(
+    configs: Mapping[str, Any],
+) -> Optional[ElasticRoundConfig]:
+    """Return the elastic round config set in a rendezvous config, or None if not set.
+
+    The waits are in seconds. The values are not validated against the rendezvous
+    settings here; call ``ElasticRoundConfig.validate`` for that.
+    """
+    present = [key for key in ELASTIC_ROUND_CONFIG_KEYS if configs.get(key) is not None]
+    if not present:
+        return None
+    missing = [key for key in ELASTIC_ROUND_CONFIG_KEYS if key not in present]
+    if missing:
+        raise ValueError(
+            f"Elastic rounds need all of {list(ELASTIC_ROUND_CONFIG_KEYS)} in the rendezvous "
+            f"config; missing {missing}."
+        )
+    return ElasticRoundConfig(
+        replica_nodes=rdzv_config_get_as_int(configs, "replica_nodes"),
+        min_replicas=rdzv_config_get_as_int(configs, "min_replicas"),
+        max_replicas=rdzv_config_get_as_int(configs, "max_replicas"),
+        startup_wait_seconds=rdzv_config_get_as_float(configs, "wait_startup"),
+        recovery_wait_seconds=rdzv_config_get_as_float(configs, "wait_recovery"),
+    )
+
+
 def rdzv_config_get_as_bool(
     configs: Mapping[str, Any], key: str, default: Optional[bool] = None
 ) -> Optional[bool]:
