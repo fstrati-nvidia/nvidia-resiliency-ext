@@ -16,6 +16,7 @@ The user writes it as an ``"elasticity"`` object in a JSON file and passes the f
           "check_interval": 300,
           "cooldown": 7200,
           "acquire_window": 600,
+          "failure_wait": 120,
           "stability_window": 600
         },
         "overrides": {
@@ -172,6 +173,9 @@ class GrowConfig:
     check_interval: float = 300.0
     cooldown: float = 7200.0
     acquire_window: float = 600.0
+    # In a failure round whose target the EM raised: how long the round waits for the larger size
+    # once the joined nodes fill the size before the failure. Bounded by the round's deadline.
+    failure_wait: float = 120.0
     # How long the scheduler's estimate must stay unchanged before acquiring. None: don't wait.
     stability_window: Optional[float] = None
 
@@ -227,7 +231,9 @@ class ElasticityConfig:
         _check_keys(wait, "wait", ("startup", "recovery"))
         grow = _as_mapping(data.get("grow", {}), "grow")
         _check_keys(
-            grow, "grow", ("check_interval", "cooldown", "acquire_window", "stability_window")
+            grow,
+            "grow",
+            ("check_interval", "cooldown", "acquire_window", "failure_wait", "stability_window"),
         )
 
         defaults_wait, defaults_grow = WaitConfig(), GrowConfig()
@@ -249,6 +255,9 @@ class ElasticityConfig:
                 cooldown=_as_seconds(grow.get("cooldown", defaults_grow.cooldown), "grow.cooldown"),
                 acquire_window=_as_seconds(
                     grow.get("acquire_window", defaults_grow.acquire_window), "grow.acquire_window"
+                ),
+                failure_wait=_as_seconds(
+                    grow.get("failure_wait", defaults_grow.failure_wait), "grow.failure_wait"
                 ),
                 stability_window=(
                     None if stability is None else _as_seconds(stability, "grow.stability_window")

@@ -6,7 +6,8 @@
 The EM runs in its own thread in the job-controller. It reads the RendezvousManager's (RM's)
 messages from its inbox and answers with requests to the RM. Its decision is each round's target:
 
-- When a round opens, the target is the largest allowed size.
+- When a round opens, the EM keeps the RM's target: the largest allowed size for the startup
+  round, and the size before the restart for later rounds.
 - With a ClusterManager (CM), the EM checks when the round opens and then every
   ``grow.check_interval`` whether waiting can still help: if the tasks still missing for the
   target can't start by the round's deadline (they are blocked, e.g. by a QOS limit, or estimated
@@ -17,7 +18,11 @@ After a round seals, the EM handles its surplus nodes (startup step 8): the stan
 the hot spares. With a live CM, it keeps them if the rest of the next larger size is likely to
 arrive within ``grow.acquire_window`` (from tasks that are starting, or a probe), and releases them
 otherwise, or once that window ends: it lowers the CM's capacity first, then ends their tasks. The
-task that hosts the EM itself (the control processes) is never released.
+task that hosts the EM itself (the control processes) is never released. Tasks that start after
+the seal (e.g. a cold spare after a failure round sealed smaller) are released too, after
+``LATE_TASK_GRACE``, unless they fill missing hot spares.
+
+Each seal starts a new generation, and with it the ``grow.cooldown`` clock (``in_cooldown``).
 
 With a CM, the EM also starts and closes it, checks it between messages (which also restarts a CM
 process that died), and logs what the scheduler reports when rounds start and seal.
@@ -32,7 +37,7 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ...shared_utils.log_manager import LogConfig
 from .cluster_manager import ClusterManager, Observation, TaskInfo, TaskState
@@ -41,6 +46,10 @@ from .messages import CapacityChanged, RoundMessage, RoundSealed, RoundStarted
 from .rendezvous_manager import RendezvousManager
 
 log = logging.getLogger(LogConfig.name)
+
+# Seconds a task must run outside the sealed round before the EM releases it: its launcher may not
+# have joined yet, or it may be a failed task that is exiting.
+LATE_TASK_GRACE = 60.0
 
 
 @dataclass
@@ -155,10 +164,17 @@ class ElasticManager:
         self._thread: Optional[threading.Thread] = None
         self._open_round: Optional[_OpenRound] = None
         self._surplus: Optional[_Surplus] = None
+        # Running tasks outside the last sealed round, and since when (wall-clock time).
+        self._late_since: Dict[str, float] = {}
+        # Tasks the EM asked the CM to release that still run.
+        self._releasing: Set[str] = set()
         # The latest messages and observation, for later decisions (and tests).
         self.last_capacity: Optional[CapacityChanged] = None
         self.last_sealed: Optional[RoundSealed] = None
         self.last_observation: Optional[Observation] = None
+        # Wall-clock time the current generation started training (its round sealed); None while
+        # a round is open. The grow.cooldown clock.
+        self.generation_started_at: Optional[float] = None
 
     def post(self, message: RoundMessage) -> None:
         """Called by the RM; never blocks."""
@@ -214,6 +230,10 @@ class ElasticManager:
             except Exception:  # Surplus nodes only idle; training goes on.
                 log.exception("Elastic manager failed to handle the surplus nodes")
                 self._surplus = None
+            try:
+                self._check_late_tasks()
+            except Exception:  # Late tasks only idle; training goes on.
+                log.exception("Elastic manager failed to handle tasks started after the seal")
 
     def _check_cluster(self) -> None:
         """Read the CM's latest observation; log when it starts or stops being alive."""
@@ -241,6 +261,7 @@ class ElasticManager:
         elif isinstance(message, RoundSealed):
             self._open_round = None
             self.last_sealed = message
+            self._on_round_sealed(message)
             self._log_cluster(f"round {message.round} sealed")
             log.info(
                 "Round %s sealed at %s/%s replicas (%s): %d active, %d spare, %d surplus nodes",
@@ -256,11 +277,29 @@ class ElasticManager:
                 self._surplus = _Surplus(message)
 
     def _on_round_started(self, message: RoundStarted) -> None:
-        # Aim for the largest allowed size; the first check comes right away.
-        target = self._config.replicas.max
-        self._open_round = _OpenRound(message.round, target, message.deadline, self._clock())
-        if target != message.target:
-            self._set_target(message.round, target)
+        # Keep the RM's target: the largest size at startup, the size before the restart later.
+        # The first check comes right away.
+        self.generation_started_at = None
+        self._open_round = _OpenRound(
+            message.round, message.target, message.deadline, self._clock()
+        )
+
+    def _on_round_sealed(self, message: RoundSealed) -> None:
+        # A new generation starts training; growing waits for grow.cooldown from now.
+        self.generation_started_at = self._clock()
+        log.info(
+            "Generation of round %s started at %s replicas; growing may start after the "
+            "%.0f s cooldown",
+            message.round,
+            message.replicas,
+            self._config.grow.cooldown,
+        )
+
+    def in_cooldown(self) -> bool:
+        """Whether growing must wait: no generation is training, or it started less than
+        grow.cooldown ago."""
+        started = self.generation_started_at
+        return started is None or self._clock() - started < self._config.grow.cooldown
 
     def _check_round(self) -> None:
         """Lower the open round's target if waiting for it can't help (startup step 5).
@@ -417,18 +456,85 @@ class ElasticManager:
         if not release:
             log.info("Round %s: no surplus task to release (%s)", sealed.round, why)
             return
-        capacity = observation.count(TaskState.RUNNING) - len(release)
+        self._release_tasks(observation, release, f"Round {sealed.round}: surplus", why)
+
+    def _check_late_tasks(self) -> None:
+        """Release tasks that started after the last seal, unless they fill missing hot spares.
+
+        Such tasks run outside the sealed round: e.g. a cold spare that Slurm started after a
+        failure round sealed smaller, or a task that started before step 8 lowered the capacity.
+        Their launchers join the rendezvous as standby, which no RoundSealed reports. A task counts
+        as late once it has run outside the round for LATE_TASK_GRACE (its launcher may not have
+        joined yet, or it may be a failed task that is exiting). While the surplus is being
+        decided on or kept, late tasks wait: they may complete the next size.
+        """
+        sealed = self.last_sealed
+        observation = self.last_observation
+        if (
+            self._cm is None
+            or sealed is None
+            or self.generation_started_at is None
+            or observation is None
+            or not observation.alive
+        ):
+            self._late_since = {}
+            return
+        now = self._clock()
+        running = {t.task_id for t in observation.tasks if t.state == TaskState.RUNNING}
+        self._releasing &= running  # released tasks that ended are done
+        in_round, _ = running_tasks_of(observation, sealed.active + sealed.spares + sealed.surplus)
+        late = [
+            t
+            for t in observation.tasks
+            if t.state == TaskState.RUNNING
+            and t.task_id not in in_round
+            and t.task_id not in self._releasing
+            and not any(same_host(n, self._control_host) for n in t.nodes)
+        ]
+        self._late_since = {t.task_id: self._late_since.get(t.task_id, now) for t in late}
+        if self._surplus is not None:
+            return
+        due = sorted(
+            (t for t in late if now - self._late_since[t.task_id] >= LATE_TASK_GRACE),
+            key=lambda t: (len(t.task_id), t.task_id),
+        )
+        if not due:
+            return
+        spare_tasks, _ = running_tasks_of(observation, sealed.spares)
+        missing_spares = max(0, self._config.spares.hot - len(spare_tasks))
+        release = {t.task_id: t for t in due[missing_spares:]}
+        if release:
+            self._release_tasks(
+                observation,
+                release,
+                f"Round {sealed.round}: tasks started after the seal",
+                f"{missing_spares} hot spares missing",
+            )
+
+    def _release_tasks(
+        self, observation: Observation, release: Dict[str, TaskInfo], what: str, why: str
+    ) -> None:
+        """End these running tasks: lower the CM's capacity first, then release their nodes."""
+        # Tasks already being released have had their capacity slot taken off.
+        capacity = len(
+            [
+                t
+                for t in observation.tasks
+                if t.state == TaskState.RUNNING and t.task_id not in self._releasing
+            ]
+        ) - len(release)
         if observation.capacity is not None:
             capacity = min(capacity, observation.capacity)
         log.info(
-            "Round %s: releasing %d surplus tasks %s, capacity %s -> %s: %s",
-            sealed.round,
+            "%s: releasing %d tasks %s, capacity %s -> %s: %s",
+            what,
             len(release),
             sorted(release),
             observation.capacity,
             capacity,
             why,
         )
+        self._releasing |= set(release)
         self._cm.set_desired_capacity(capacity)
         self._cm.release([node for task in release.values() for node in task.nodes])
 

@@ -35,6 +35,7 @@ FULL_JSON = """
       "check_interval": 300,
       "cooldown": 7200,
       "acquire_window": 600,
+      "failure_wait": 90,
       "stability_window": 600
     },
     "overrides": {
@@ -69,7 +70,11 @@ def test_load_full_json(tmp_path):
         spares=SparesConfig(hot=1),
         wait=WaitConfig(startup=900.0, recovery=300.0),
         grow=GrowConfig(
-            check_interval=300.0, cooldown=7200.0, acquire_window=600.0, stability_window=600.0
+            check_interval=300.0,
+            cooldown=7200.0,
+            acquire_window=600.0,
+            failure_wait=90.0,
+            stability_window=600.0,
         ),
         overrides={
             1: SizeOverrides(train={"--global-batch-size": 256, "--lr": 1.0e-4}),

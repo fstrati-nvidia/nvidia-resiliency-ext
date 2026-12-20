@@ -186,7 +186,7 @@ def test_a_failing_listener_does_not_stop_the_rm():
 # --- EM --------------------------------------------------------------------------------
 
 
-def test_em_sets_max_when_a_round_starts_below_it():
+def test_em_keeps_the_size_before_a_failure_as_the_target():
     rm = RendezvousManager(_config(), None)
     em = ElasticManager(rm.config, rm)
     em.start()
@@ -194,12 +194,39 @@ def test_em_sets_max_when_a_round_starts_below_it():
         rm.round_opened(0, 60.0, 0.0)
         rm.round_sealed(0, _seal(1), active=["x1", "x2"], standby=[])
         _wait_until(lambda: em.last_sealed is not None)
-        # The recovery round starts at the last size, 1; the EM asks for max, 3.
+        # The recovery round starts at the last size, 1, and the EM leaves it there.
         assert rm.round_opened(1, 30.0, 0.0) == 1
-        _wait_until(lambda: rm.round_target(1) == 3)
+        _wait_until(lambda: em._open_round is not None)
+        _settle()
+        assert rm.round_target(1) == 1
     finally:
         em.stop()
     assert em.last_sealed.replicas == 1
+
+
+def test_each_seal_starts_the_cooldown():
+    clock = _Clock()
+    rm = RendezvousManager(_config(), None)
+    em = ElasticManager(rm.config, rm, clock=clock)
+    em.start()
+    try:
+        assert em.in_cooldown()  # nothing trains yet
+        rm.round_opened(0, 60.0, 0.0)
+        rm.round_sealed(0, _seal(2), active=[], standby=[])
+        _wait_until(lambda: em.generation_started_at == NOW)
+        clock.now += 7199.0  # grow.cooldown is 7200 s by default
+        assert em.in_cooldown()
+        clock.now += 1.0
+        assert not em.in_cooldown()
+        # A restart ends the generation; the next seal starts the clock again.
+        rm.round_opened(1, 30.0, 0.0)
+        _wait_until(lambda: em.generation_started_at is None)
+        assert em.in_cooldown()
+        rm.round_sealed(1, _seal(2), active=[], standby=[])
+        _wait_until(lambda: em.generation_started_at == clock.now)
+        assert em.in_cooldown()
+    finally:
+        em.stop()
 
 
 def test_em_records_capacity_and_seal():
@@ -587,5 +614,72 @@ def test_surplus_waits_for_a_live_cm():
         cm.observation = Observation(NOW, True, capacity=8, tasks=_running(*range(8)))
         _wait_until(lambda: cm.calls.release.called)
         assert _released(cm) == (6, ["n6", "n7"])
+    finally:
+        em.stop()
+
+
+# --- EM: tasks that start after the seal ---------------------------------------------------------
+#
+# Round 0 sealed at 1 replica on tasks 0 and 1, with no surplus. Task 4 then starts (e.g. a cold spare
+# after the round sealed smaller): it runs outside the round, so the EM releases it once it has
+# done so for LATE_TASK_GRACE (60 s).
+
+
+def test_a_task_that_starts_after_the_seal_is_released():
+    observation = Observation(NOW, True, capacity=3, tasks=_running(0, 1, 4))
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _settle()
+        cm.calls.release.assert_not_called()  # its launcher may not have joined yet
+        clock.now += 60.0
+        _wait_until(lambda: cm.calls.release.called)
+        assert _released(cm) == (2, ["n4"])
+        # It still runs until the helper ends it; it isn't released twice.
+        _settle()
+        assert cm.calls.release.call_count == 1
+    finally:
+        em.stop()
+
+
+def test_tasks_that_start_after_the_seal_fill_missing_hot_spares():
+    # spares.hot is 1, and the round sealed without a spare: task 4 becomes it; task 5 is released.
+    observation = Observation(NOW, True, capacity=4, tasks=_running(0, 1, 4, 5))
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1]), hot=1)
+    try:
+        clock.now += 60.0
+        _wait_until(lambda: cm.calls.release.called)
+        assert _released(cm) == (3, ["n5"])
+    finally:
+        em.stop()
+
+
+def test_the_control_task_is_not_a_late_task():
+    # The control processes' task (n0) runs outside the round.
+    observation = Observation(NOW, True, capacity=3, tasks=_running(0, 1, 2))
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [1, 2]))
+    try:
+        clock.now += 60.0
+        _settle()
+        cm.calls.release.assert_not_called()
+    finally:
+        em.stop()
+
+
+def test_late_tasks_wait_while_the_surplus_is_kept():
+    # Surplus n2 is kept: a probe says the 2nd replica's last node comes soon. Task 4, which
+    # started after the seal, may be that node, so it isn't released before the surplus.
+    observation = Observation(
+        NOW,
+        True,
+        applied_request=5,
+        capacity=5,
+        tasks=_running(0, 1, 2, 4),
+        probes=(ProbeResult(1, NOW + 60, NOW),),
+    )
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
+    try:
+        clock.now += 60.0
+        _settle()
+        cm.calls.release.assert_not_called()
     finally:
         em.stop()
