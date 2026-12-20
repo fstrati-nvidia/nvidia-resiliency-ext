@@ -114,6 +114,11 @@ def test_largest_at_most():
     assert [sizes.largest_at_most(n) for n in (1, 2, 3, 5, 9)] == [None, 2, 2, 4, 6]
 
 
+def test_smallest_above():
+    sizes = ReplicaSizes((2, 4, 6))
+    assert [sizes.smallest_above(n) for n in (1, 2, 3, 5, 6, 9)] == [2, 4, 4, 6, None, None]
+
+
 @pytest.mark.parametrize(
     "changes, match",
     [

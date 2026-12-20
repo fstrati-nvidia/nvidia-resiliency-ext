@@ -63,6 +63,10 @@ class TaskInfo:
     # Wall-clock time (time.time()) the scheduler expects a pending task to start; None if it gives
     # no estimate.
     start_estimate: Optional[float] = None
+    # A pending task that won't start until something outside the job changes: a limit (e.g. a
+    # QOS limit), a hold, or nodes or a partition that are unavailable. The CM decides from the
+    # reason; waiting for resources or priority, or for the job's own capacity, isn't blocked.
+    blocked: bool = False
 
 
 @dataclass(frozen=True)

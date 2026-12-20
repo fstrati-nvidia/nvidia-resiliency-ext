@@ -14,6 +14,7 @@ from nvidia_resiliency_ext.fault_tolerance.elasticity import (
     TaskState,
     cluster_manager_from_env,
 )
+from nvidia_resiliency_ext.fault_tolerance.elasticity.slurm_cluster_manager import is_blocked
 from nvidia_resiliency_ext.fault_tolerance.elasticity.slurm_helper import (
     SlurmHelper,
     parse_slurm_time,
@@ -100,6 +101,38 @@ def test_observe_maps_the_helpers_report(cm):
     assert observation.drained_nodes == ("n3",)
     assert observation.probe(8) == ProbeResult(8, NOW + 300, NOW - 5, None)
     assert observation.errors == ("squeue: slow",)
+    assert not observation.tasks[3].blocked
+
+
+@pytest.mark.parametrize(
+    ("reason", "blocked"),
+    [
+        (None, False),
+        ("Resources", False),
+        ("Priority", False),
+        ("BeginTime", False),
+        ("JobArrayTaskLimit", False),  # the job's own throttle, which the EM can raise
+        ("QOSMaxNodePerUserLimit", True),
+        ("QOSGrpGRES", True),
+        ("AssocGrpNodeLimit", True),
+        ("MaxNodePerUserLimit", True),
+        ("JobHeldUser", True),
+        ("ReqNodeNotAvail, UnavailableNodes:n7", True),
+        ("PartitionTimeLimit", True),
+        ("BadConstraints", True),
+    ],
+)
+def test_pending_reasons_that_block_a_task(reason, blocked):
+    assert is_blocked(reason) is blocked
+
+
+def test_observe_marks_blocked_tasks(cm, clock):
+    tasks = _observed()["tasks"]
+    tasks[3]["reason"] = "QOSMaxNodePerUserLimit"
+    write_json_atomic(cm.observed_path, _observed(written_at=NOW + 10, poll=2, tasks=tasks))
+    clock.now += 10
+
+    assert cm.observe().tasks[3].blocked
 
 
 def test_helper_errors_are_reported_once_per_poll(cm):

@@ -41,6 +41,27 @@ HELPER_DIR_ENV = "NVRX_SLURM_HELPER_DIR"
 # Slurm states of a task that is starting or running.
 _RUNNING_STATES = {"RUNNING", "CONFIGURING"}
 
+# Pending reasons that don't clear by themselves (TaskInfo.blocked): QOS and association limits,
+# holds, and unavailable nodes or partitions. Any reason with "Limit" in it counts too, except
+# the array throttle's, which the EM controls.
+_BLOCKED_REASON_PREFIXES = (
+    "QOS",
+    "Assoc",
+    "JobHeld",
+    "ReqNodeNotAvail",
+    "Partition",
+    "Invalid",
+    "NodeDown",
+    "BadConstraints",
+)
+
+
+def is_blocked(reason: Optional[str]) -> bool:
+    """Whether a Slurm pending reason means the task won't start until something else changes."""
+    if not reason or reason == slurm_helper.THROTTLE_REASON:
+        return False
+    return "Limit" in reason or reason.startswith(_BLOCKED_REASON_PREFIXES)
+
 
 class SlurmClusterManager(ClusterManager):
     """The CM for a Slurm job array, through the Slurm helper's files.
@@ -201,12 +222,14 @@ class SlurmClusterManager(ClusterManager):
         else:
             # Released and not gone yet, or finishing (COMPLETING, ...).
             state = TaskState.ENDING
+        reason = task.get("reason") if state == TaskState.PENDING else None
         return TaskInfo(
             task_id=task_id,
             state=state,
             nodes=tuple(task.get("nodes") or ()),
-            reason=task.get("reason") if state == TaskState.PENDING else None,
+            reason=reason,
             start_estimate=task.get("start"),
+            blocked=is_blocked(reason),
         )
 
     def _write(self) -> int:

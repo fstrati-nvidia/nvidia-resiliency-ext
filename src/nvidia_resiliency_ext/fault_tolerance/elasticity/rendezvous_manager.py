@@ -69,6 +69,11 @@ class RendezvousManager:
     def config(self) -> ElasticityConfig:
         return self._config
 
+    @property
+    def replacement_group_size(self) -> Optional[int]:
+        """Nodes per array task, or None outside job arrays."""
+        return self._replacement_group_size
+
     def set_listener(self, listener: Optional[Callable[[RoundMessage], None]]) -> None:
         self._listener = listener
 

@@ -116,6 +116,11 @@ class ReplicaSizes:
         fitting = [n for n in self.allowed if n <= replicas]
         return fitting[-1] if fitting else None
 
+    def smallest_above(self, replicas: int) -> Optional[int]:
+        """Return the smallest allowed size > replicas, or None if replicas >= max."""
+        larger = [n for n in self.allowed if n > replicas]
+        return larger[0] if larger else None
+
     @classmethod
     def from_dict(cls, data: Any) -> ReplicaSizes:
         data = _as_mapping(data, "replicas")
