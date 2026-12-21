@@ -5,8 +5,10 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -349,3 +351,109 @@ def test_command_line_polls_once(tmp_path):
         observed = json.load(f)
     assert observed["throttle"] == 2
     assert observed["tasks"][0]["nodes"] == ["node00"]
+
+
+# --- --supervise ------------------------------------------------------------------------------------
+
+
+def _wait_for(condition, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def _in_thread(supervisor):
+    thread = threading.Thread(target=supervisor.run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_supervisor_restarts_the_helper_after_a_growing_wait(tmp_path):
+    starts = tmp_path / "starts"
+    child = f"import time; open({str(starts)!r}, 'a').write(f'{{time.monotonic()}}\\n'); exit(1)"
+    supervisor = slurm_helper.Supervisor([sys.executable, "-c", child], 0.2, 0.8)
+    thread = _in_thread(supervisor)
+    try:
+        _wait_for(lambda: starts.exists() and len(starts.read_text().split()) >= 4)
+    finally:
+        supervisor.stop()
+        thread.join(10)
+    assert not thread.is_alive()
+    times = [float(t) for t in starts.read_text().split()]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    # 0.2, 0.4, then 0.8 s, plus the time a child takes to start.
+    assert gaps[0] >= 0.2 and gaps[1] >= 0.4 and gaps[2] >= 0.8
+    assert supervisor.restarts >= 3
+
+
+def test_supervisor_stop_ends_the_helper_without_a_restart(tmp_path):
+    starts = tmp_path / "starts"
+    child = f"import time; open({str(starts)!r}, 'a').write('x\\n'); time.sleep(60)"
+    supervisor = slurm_helper.Supervisor([sys.executable, "-c", child], 0.1, 0.1)
+    thread = _in_thread(supervisor)
+    _wait_for(starts.exists)
+    supervisor.stop()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert starts.read_text() == "x\n"
+    assert supervisor.restarts == 0
+
+
+def test_the_helper_exits_when_its_supervisor_is_gone(tmp_path):
+    # The test process is the parent, not pid 1: the helper exits before its first poll.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            slurm_helper.__file__,
+            "--dir",
+            str(tmp_path / "cluster"),
+            "--array-job-id",
+            "123",
+            "--parent-pid=1",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0
+    assert "supervisor (pid 1) is gone" in result.stderr
+    assert not (tmp_path / "cluster" / "observed.json").exists()
+
+
+def test_command_line_supervise_serves_until_sigterm(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _executable(fake_bin / "squeue", "#!/bin/bash\necho '0|RUNNING|None|N/A|node00'\n")
+    _executable(fake_bin / "scontrol", "#!/bin/bash\necho 'ArrayTaskThrottle=2'\n")
+    _executable(fake_bin / "sinfo", "#!/bin/bash\n")
+    directory = tmp_path / "cluster"
+    observed = directory / "observed.json"
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    supervisor = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            slurm_helper.__file__,
+            "--dir",
+            str(directory),
+            "--array-job-id",
+            "123",
+            "--interval",
+            "0.2",
+            "--supervise",
+        ],
+        env=env,
+    )
+    try:
+        _wait_for(observed.exists, timeout=30.0)
+        supervisor.send_signal(signal.SIGTERM)
+        assert supervisor.wait(timeout=30) == 0
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+    # The helper has stopped too: observed.json no longer changes.
+    written = observed.stat().st_mtime_ns
+    time.sleep(1.0)
+    assert observed.stat().st_mtime_ns == written

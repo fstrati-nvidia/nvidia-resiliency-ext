@@ -7,7 +7,13 @@ The CM runs inside the container, which has no Slurm client. So array task 0's b
 this helper on the host, in the background, next to the segment-health poller:
 
     python3 slurm_helper.py --dir <job dir>/cluster --array-job-id "$SLURM_ARRAY_JOB_ID" \\
-        --probe-arg=--segment=16 --probe-arg=--exclusive &
+        --probe-arg=--segment=16 --probe-arg=--exclusive --supervise &
+
+With ``--supervise``, the process started is a small supervisor: it runs the helper as a child
+process, and restarts it whenever it exits, after a wait that grows from 10 s to 5 min. SIGTERM to
+the supervisor (e.g. from the batch script's exit trap) ends both. The helper exits on its own if
+the supervisor is gone (e.g. killed with SIGKILL). A restarted helper starts from scratch: it
+applies the current ``desired.json`` again.
 
 It uses the Python standard library only (the host has no NVRx), and the CM imports it for the
 file format. The two talk through two JSON files in ``--dir``; each has one writer, which writes
@@ -84,6 +90,9 @@ DEFAULT_INTERVAL = 10.0
 COMMAND_TIMEOUT = 30.0
 # Probe results kept in observed.json.
 MAX_PROBES = 32
+# --supervise: the wait before restarting the helper, (first, longest) in seconds.
+SUPERVISE_FIRST_WAIT = 10.0
+SUPERVISE_LONGEST_WAIT = 300.0
 
 Runner = Callable[[Sequence[str]], Tuple[int, str, str]]
 
@@ -274,9 +283,14 @@ class SlurmHelper:
             log(error)
         return observed
 
-    def serve(self, interval: float = DEFAULT_INTERVAL) -> None:
+    def serve(self, interval: float = DEFAULT_INTERVAL, parent_pid: Optional[int] = None) -> None:
+        """Poll every ``interval`` seconds. With ``parent_pid`` (the supervisor's), return once
+        that process is no longer the parent: the helper never outlives its supervisor."""
         log(f"serving array job {self.array_job_id} in {self.directory} every {interval:g}s")
         while True:
+            if parent_pid is not None and os.getppid() != parent_pid:
+                log(f"the supervisor (pid {parent_pid}) is gone; exiting")
+                return
             started = time.monotonic()
             try:
                 self.poll()
@@ -498,11 +512,80 @@ def _slurm_reason(reason: str) -> Optional[str]:
     return None if reason in ("", "None", "(null)") else reason
 
 
+# --- Supervising -----------------------------------------------------------------------------------
+
+
+class Supervisor:
+    """Runs the helper as a child process, and restarts it whenever it exits (``--supervise``).
+
+    The wait before a restart starts at ``first_wait`` and doubles after each child that ran less
+    than ``longest_wait``, up to ``longest_wait``. It never gives up: while the helper is down, the
+    job only can't grow or release nodes. ``stop()`` (on SIGTERM or SIGINT) ends the child and
+    returns from ``run()`` without a restart.
+    """
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        first_wait: float = SUPERVISE_FIRST_WAIT,
+        longest_wait: float = SUPERVISE_LONGEST_WAIT,
+    ) -> None:
+        self._command = list(command)
+        self._first_wait = first_wait
+        self._longest_wait = longest_wait
+        self._stopping = False
+        self._child: Optional[subprocess.Popen] = None
+        self.restarts = 0
+
+    def stop(self) -> None:
+        """End the child and don't restart it. Safe to call from a signal handler."""
+        self._stopping = True
+        child = self._child
+        if child is not None:
+            try:
+                child.terminate()
+            except OSError:  # it has exited already
+                pass
+
+    def run(self) -> int:
+        wait = self._first_wait
+        while not self._stopping:
+            started = time.monotonic()
+            self._child = subprocess.Popen(self._command)  # nosec B603 - this script, no shell
+            if self._stopping:  # stop() came before the child existed
+                self._child.terminate()
+            code = self._child.wait()
+            if self._stopping:
+                break
+            if time.monotonic() - started >= self._longest_wait:
+                wait = self._first_wait
+            log(f"the helper exited with {code}; restarting it in {wait:g}s")
+            self._sleep(wait)
+            wait = min(wait * 2, self._longest_wait)
+            if not self._stopping:
+                self.restarts += 1
+                log(f"restarting the helper (restart {self.restarts})")
+        log("supervisor stopped")
+        return 0
+
+    def _sleep(self, seconds: float) -> None:
+        """Sleep, but return soon after stop()."""
+        end = time.monotonic() + seconds
+        while not self._stopping:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 1.0))
+
+
 # --- Command line ----------------------------------------------------------------------------------
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run the Slurm commands the Slurm CM asks for.")
+    # No abbreviations: --supervise is found by its exact name to build the child's arguments.
+    parser = argparse.ArgumentParser(
+        description="Run the Slurm commands the Slurm CM asks for.", allow_abbrev=False
+    )
     parser.add_argument("--dir", required=True, help="directory of desired.json / observed.json")
     parser.add_argument("--array-job-id", required=True, help="SLURM_ARRAY_JOB_ID")
     parser.add_argument(
@@ -516,18 +599,39 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="extra sbatch --test-only option, e.g. --probe-arg=--segment=16; repeatable",
     )
     parser.add_argument("--once", action="store_true", help="poll once and exit")
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--supervise",
+        action="store_true",
+        help="run the helper as a child process, and restart it whenever it exits",
+    )
+    # Set by the supervisor on its child.
+    parser.add_argument("--parent-pid", type=int, default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.supervise and args.once:
+        parser.error("--supervise and --once can't be used together")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
+    if args.supervise:
+        interpreter = [sys.executable, "-I"] if sys.flags.isolated else [sys.executable]
+        child_args = [arg for arg in argv if arg != "--supervise"]
+        supervisor = Supervisor(
+            interpreter + [os.path.abspath(__file__)] + child_args + [f"--parent-pid={os.getpid()}"]
+        )
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda signum, frame: supervisor.stop())
+        log(f"supervising the helper for array job {args.array_job_id}")
+        return supervisor.run()
     os.makedirs(args.dir, exist_ok=True)
     helper = SlurmHelper(args.dir, args.array_job_id, args.control_task, args.probe_arg)
     if args.once:
         helper.poll()
         return 0
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
-    helper.serve(args.interval)
+    helper.serve(args.interval, args.parent_pid)
     return 0
 
 
