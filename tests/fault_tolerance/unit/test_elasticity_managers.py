@@ -126,8 +126,42 @@ def test_not_implemented_requests_raise():
         rm.exclude_nodes(["a"])
     with pytest.raises(NotImplementedError):
         rm.include_nodes(["a"])
-    with pytest.raises(NotImplementedError):
-        rm.request_restart("grow", 3, exclude=["a"])
+
+
+def test_requested_restart_gives_the_next_round_its_target():
+    rm, messages = _rm()
+    rm.round_opened(0, 60.0, 0.0)
+    rm.round_sealed(0, _seal(1), active=[], standby=[])
+    assert rm.take_restart_request() is None
+    not_allowed = rm.request_restart("grow", 4)
+    replaced = rm.request_restart("grow", 2)
+    result = rm.request_restart("grow", 3)
+
+    # The rendezvous loop takes the last valid request, then opens the round.
+    assert rm.take_restart_request() == "grow"
+    assert rm.take_restart_request() is None
+    assert rm.round_opened(1, 30.0, 0.0) == 3
+    assert (not_allowed.result(timeout=0), replaced.result(timeout=0)) == (False, False)
+    assert result.result(timeout=0) is True
+    # The round after it starts at the size it sealed at, as usual.
+    rm.round_sealed(1, _seal(2), active=[], standby=[])
+    assert rm.round_opened(2, 30.0, 0.0) == 2
+
+
+def test_restart_requests_are_rejected_when_another_round_opens_first():
+    rm, _ = _rm()
+    rm.round_opened(0, 60.0, 0.0)
+    rm.round_sealed(0, _seal(1), active=[], standby=[])
+    queued = rm.request_restart("grow", 3)
+    assert rm.round_opened(1, 30.0, 0.0) == 1  # a failure round
+    assert queued.result(timeout=0) is False
+    # Taken, but the loop found the next round open already.
+    rm.round_sealed(1, _seal(1), active=[], standby=[])
+    taken = rm.request_restart("grow", 3)
+    assert rm.take_restart_request() == "grow"
+    rm.cancel_restart("the next round was already open")
+    assert taken.result(timeout=0) is False
+    assert rm.round_opened(2, 30.0, 0.0) == 1
 
 
 # --- RM: reports -----------------------------------------------------------------------
@@ -425,6 +459,8 @@ class _FakeCM:
         self.observation = observation
         self.calls = MagicMock(spec=ClusterManager)
         self.calls.probe.return_value = 5
+        self.calls.set_desired_capacity.return_value = 6
+        self.calls.release.return_value = 7
 
     def observe(self):
         return self.observation
@@ -456,6 +492,11 @@ def _released(cm):
     return cm.calls.set_desired_capacity.call_args[0][0], sorted(cm.calls.release.call_args[0][0])
 
 
+def _probed(cm):
+    """The node counts of each probe the EM asked for (surplus and capacity probes)."""
+    return [call.args[0] for call in cm.calls.probe.call_args_list]
+
+
 def test_same_host_and_running_tasks_of():
     assert same_host("n1", "n1") and same_host("n1", "n1.cluster")
     assert same_host("n1.cluster", "n1") and not same_host("n1", "n10.cluster")
@@ -481,8 +522,7 @@ def test_surplus_is_released_when_the_probe_says_the_rest_comes_too_late():
     observation = Observation(NOW, True, capacity=4, tasks=_running(0, 1, 2))
     em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
     try:
-        _wait_until(lambda: cm.calls.probe.called)
-        assert cm.calls.probe.call_args[0][0] == [1]
+        _wait_until(lambda: [1] in _probed(cm))
         _settle()
         cm.calls.release.assert_not_called()  # the probe hasn't run yet
         cm.observation = Observation(
@@ -508,7 +548,7 @@ def test_surplus_is_released_without_a_probe_estimate(probe):
     observation = Observation(NOW, True, capacity=4, tasks=_running(0, 1, 2))
     em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
     try:
-        _wait_until(lambda: cm.calls.probe.called)
+        _wait_until(lambda: [1] in _probed(cm))
         cm.observation = Observation(
             NOW, True, applied_request=5, capacity=4, tasks=_running(0, 1, 2), probes=(probe,)
         )
@@ -532,8 +572,8 @@ def test_surplus_is_released_without_a_probe_when_the_capacity_is_full():
     em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
     try:
         _wait_until(lambda: cm.calls.release.called)
+        # Released although the probe result says the node would start in 60 s.
         assert _released(cm) == (2, ["n2"])
-        cm.calls.probe.assert_not_called()
     finally:
         em.stop()
 
@@ -549,7 +589,7 @@ def test_surplus_is_kept_while_the_rest_is_likely_then_released():
     )
     em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
     try:
-        _wait_until(lambda: cm.calls.probe.called)
+        _wait_until(lambda: [1] in _probed(cm))
         _settle()
         cm.calls.release.assert_not_called()
         cm.calls.set_desired_capacity.assert_not_called()
@@ -572,7 +612,7 @@ def test_surplus_is_kept_without_a_probe_when_the_rest_is_starting(starting):
     em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1], surplus=[2]))
     try:
         _settle()
-        cm.calls.probe.assert_not_called()
+        assert [1] not in _probed(cm)
         cm.calls.release.assert_not_called()
     finally:
         em.stop()
@@ -614,6 +654,176 @@ def test_surplus_waits_for_a_live_cm():
         cm.observation = Observation(NOW, True, capacity=8, tasks=_running(*range(8)))
         _wait_until(lambda: cm.calls.release.called)
         assert _released(cm) == (6, ["n6", "n7"])
+    finally:
+        em.stop()
+
+
+# --- EM: probing for a larger size while training ----------------------------------------------
+#
+# Round 0 sealed at 1 replica on tasks 0 and 1. Sizes 2 and 3 miss 2 and 4 nodes. The fake CM
+# numbers every request 5.
+
+
+def test_the_em_probes_for_the_larger_sizes_every_check_interval():
+    observation = Observation(NOW, True, capacity=2, tasks=_running(0, 1), budget_left=8)
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _wait_until(lambda: _probed(cm) == [[2, 4]])  # right at the seal
+        assert em.capacity_estimate is None  # until the helper has run the probe
+        cm.observation = Observation(
+            NOW,
+            True,
+            applied_request=5,
+            capacity=2,
+            tasks=_running(0, 1),
+            budget_left=8,
+            probes=(ProbeResult(2, NOW + 100, NOW), ProbeResult(4, NOW + 5000, NOW)),
+        )
+        _wait_until(lambda: em.capacity_estimate is not None)
+        assert (em.capacity_estimate.round, em.capacity_estimate.replicas) == (0, 2)
+        _settle()
+        assert len(_probed(cm)) == 1
+        clock.now += 300.0  # grow.check_interval
+        _wait_until(lambda: len(_probed(cm)) == 2)
+    finally:
+        em.stop()
+
+
+def test_probes_count_arrived_nodes_and_the_array_budget():
+    # Task 4 started after the seal: sizes 2 and 3 miss 1 and 3 nodes. Only 2 array indices
+    # are left, so size 3 can't be reached and isn't probed.
+    observation = Observation(NOW, True, capacity=3, tasks=_running(0, 1, 4), budget_left=2)
+    em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _wait_until(lambda: _probed(cm) == [[1]])
+    finally:
+        em.stop()
+
+
+def test_sizes_whose_nodes_have_arrived_are_likely_without_a_probe():
+    # Tasks 2 and 3 started after the seal: size 2 has all its nodes; size 3 misses 2.
+    observation = Observation(NOW, True, capacity=4, tasks=_running(0, 1, 2, 3))
+    em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _wait_until(lambda: _probed(cm) == [[2]])
+        cm.observation = dataclasses.replace(observation, applied_request=5)  # no estimate
+        _wait_until(lambda: em.capacity_estimate is not None)
+        assert em.capacity_estimate.replicas == 2
+    finally:
+        em.stop()
+
+
+def test_no_probing_while_a_round_is_open():
+    observation = Observation(NOW, True, capacity=2, tasks=_running(0, 1))
+    em, cm, clock = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _wait_until(lambda: len(_probed(cm)) == 1)
+        em.post(RoundStarted(1, 1, 30.0, NOW + 30.0))
+        _wait_until(lambda: em.generation_started_at is None)
+        clock.now += 300.0
+        _settle()
+        assert len(_probed(cm)) == 1
+    finally:
+        em.stop()
+
+
+# --- EM: acquiring nodes for a grow ---------------------------------------------------------------
+#
+# Round 0 sealed at 1 replica on tasks 0 and 1, with the capacity at 2 tasks. Slurm estimates
+# that 2 more nodes (size 2) start at NOW + 7300 s: not within the 600 s window during the
+# cooldown (7200 s), but within it once the cooldown has ended. Size 3's 4 nodes have no estimate.
+
+
+def _grow_observation(tasks, observed_at=NOW, applied_request=5, capacity=2):
+    return Observation(
+        observed_at,
+        True,
+        applied_request=applied_request,
+        capacity=capacity,
+        tasks=tasks,
+        budget_left=8,
+        probes=(ProbeResult(2, NOW + 7300, NOW),),
+    )
+
+
+def _capacities(cm):
+    return [call.args[0] for call in cm.calls.set_desired_capacity.call_args_list]
+
+
+def _acquiring():
+    """The EM right after it raised the capacity to 4 for size 2, once the cooldown ended."""
+    em, cm, clock = _em_after_seal(_grow_observation(_running(0, 1)), _sealed(1, [0, 1]))
+    _settle()
+    assert _capacities(cm) == []  # nothing during the cooldown
+    clock.now += 7200.0
+    _wait_until(lambda: _capacities(cm) == [4])
+    return em, cm, clock
+
+
+def _after_the_raise(cm, *steps):
+    """The helper applies the raise (request 6), then reports these tasks, one report each."""
+    for i, tasks in enumerate(steps):
+        cm.observation = _grow_observation(tasks, NOW + 7210 + 10 * i, applied_request=6)
+        _settle()
+
+
+def test_grow_restarts_once_the_acquired_nodes_have_all_arrived():
+    em, cm, _ = _acquiring()
+    try:
+        _after_the_raise(cm, _running(0, 1) + (_pending("2"), _pending("3")), _running(0, 1, 2, 3))
+        _wait_until(lambda: em._rm.take_restart_request() == "grow")
+        assert em._rm.round_opened(1, 30.0, NOW) == 2
+        assert _capacities(cm) == [4]  # already what the 4 running tasks need
+        cm.calls.release.assert_not_called()  # the arrived tasks aren't late tasks
+    finally:
+        em.stop()
+
+
+def test_grow_gives_up_when_no_full_replica_arrives_within_the_window():
+    em, cm, clock = _acquiring()
+    try:
+        _after_the_raise(cm, _running(0, 1) + (_pending("2"), _pending("3")), _running(0, 1, 2))
+        cm.calls.release.assert_not_called()
+        clock.now += 600.0  # grow.acquire_window
+        # The capacity goes back to the running tasks; then task 2 is released as a late task.
+        _wait_until(lambda: cm.calls.release.called)
+        assert _capacities(cm) == [4, 3, 2]
+        assert sorted(cm.calls.release.call_args.args[0]) == ["n2"]
+        assert em._rm.take_restart_request() is None
+    finally:
+        em.stop()
+
+
+def test_grow_gives_up_when_slurm_blocks_the_acquired_tasks():
+    em, cm, _ = _acquiring()
+    try:
+        blocked = _running(0, 1) + (_qos_blocked("2"), _qos_blocked("3"))
+        _after_the_raise(cm, blocked, blocked)
+        _wait_until(lambda: _capacities(cm) == [4, 2])
+        assert em._rm.take_restart_request() is None
+    finally:
+        em.stop()
+
+
+def test_the_capacity_drops_to_what_the_generation_needs_after_a_seal():
+    # Capacity 4, but only tasks 0 and 1 train, with no surplus and no hot spare to wait for.
+    observation = Observation(
+        NOW, True, capacity=4, tasks=_running(0, 1) + (_pending("2"), _pending("3"))
+    )
+    em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1]))
+    try:
+        _wait_until(lambda: _capacities(cm) == [2])
+    finally:
+        em.stop()
+
+
+def test_after_a_seal_the_capacity_keeps_room_for_missing_hot_spares():
+    observation = Observation(
+        NOW, True, capacity=4, tasks=_running(0, 1) + (_pending("2"), _pending("3"))
+    )
+    em, cm, _ = _em_after_seal(observation, _sealed(1, [0, 1]), hot=1)
+    try:
+        _wait_until(lambda: _capacities(cm) == [3])
     finally:
         em.stop()
 
@@ -681,5 +891,84 @@ def test_late_tasks_wait_while_the_surplus_is_kept():
         clock.now += 60.0
         _settle()
         cm.calls.release.assert_not_called()
+    finally:
+        em.stop()
+
+
+# --- EM: growing in a failure round --------------------------------------------------------------
+#
+# Round 0 sealed at 1 replica on tasks 0 and 1, with the capacity at 2 tasks. A probe says size 2's
+# 2 more nodes start at ``start``. Then a training process fails: round 1 opens with the size
+# before the failure, 1, as its target and a deadline 600 s on. grow.failure_wait is 120 s.
+
+FAILURE_DEADLINE = NOW + 600.0
+
+
+def _failure_round(start=NOW + 100, stale=False):
+    observation = Observation(
+        NOW,
+        True,
+        applied_request=5,
+        capacity=2,
+        tasks=_running(0, 1),
+        budget_left=8,
+        probes=(ProbeResult(2, start, NOW), ProbeResult(4, NOW + 5000, NOW)),
+    )
+    cm = _FakeCM(observation)
+    clock = _Clock()
+    rm = RendezvousManager(_config(), replacement_group_size=1)
+    em = ElasticManager(rm.config, rm, cluster_manager=cm, clock=clock, control_host="n0")
+    em.start()
+    rm.round_opened(0, WAIT, DEADLINE)
+    rm.round_sealed(0, _seal(1), active=[_addr(0), _addr(1)], standby=[])
+    _wait_until(lambda: em.capacity_estimate is not None)
+    if stale:
+        # The next probe, a check_interval later, hasn't been answered.
+        cm.observation = dataclasses.replace(observation, applied_request=4)
+        clock.now += 301.0
+        _settle()
+    assert rm.round_opened(1, 30.0, clock.now + 600.0) == 1
+    _settle()
+    return em, rm, cm, clock
+
+
+def test_a_failure_round_aims_for_a_larger_size_likely_before_its_deadline():
+    em, rm, cm, _ = _failure_round()
+    try:
+        _wait_until(lambda: rm.round_target(1) == 2)
+        assert _capacities(cm) == [4]
+    finally:
+        em.stop()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"start": FAILURE_DEADLINE + 60}, id="after_the_deadline"),
+        pytest.param({"stale": True}, id="stale_estimate"),
+    ],
+)
+def test_a_failure_round_keeps_its_size_without_a_likely_larger_one(kwargs):
+    em, rm, cm, _ = _failure_round(**kwargs)
+    try:
+        assert rm.round_target(1) == 1
+        assert _capacities(cm) == []
+    finally:
+        em.stop()
+
+
+def test_a_failure_round_goes_back_to_the_old_size_after_failure_wait():
+    em, rm, _, clock = _failure_round()
+    try:
+        _wait_until(lambda: rm.round_target(1) == 2)
+        # The nodes for 1 replica have joined; the round waits up to 120 s for 2.
+        rm.capacity(1, 2, 1)
+        _wait_until(lambda: em.last_capacity is not None)
+        _settle()
+        clock.now += 119.0
+        _settle()
+        assert rm.round_target(1) == 2
+        clock.now += 1.0
+        _wait_until(lambda: rm.round_target(1) == 1)
     finally:
         em.stop()

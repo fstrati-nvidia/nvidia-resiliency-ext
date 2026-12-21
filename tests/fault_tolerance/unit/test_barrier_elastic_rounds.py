@@ -343,6 +343,57 @@ def test_elastic_manager_target_2_sealed_at_1():
     assert em.last_capacity == CapacityChanged(0, 3, 1)
 
 
+# --- Restarts requested by the EM ----------------------------------------------------------
+
+
+def _sealed_at_1_of_3():
+    """Round 0 sealed at 1 replica (of 1 to 3), on 3 nodes; the host waits between rounds."""
+    rm = _rm(replicas={"range": {"min": 1, "max": 3}}, startup=0.2, recovery=1.5)
+    state = _make_state(rm)
+    _seed(state, [_node(i) for i in range(3)])
+    _close(state, min_nodes=2, max_nodes=8)
+    assert _seal(state).replicas == 1
+    return rm, state
+
+
+@pytest.mark.parametrize("synced", [False, True], ids=["round_closed", "scan_advanced"])
+def test_requested_restart_opens_the_next_round_with_its_target(synced):
+    """A grow: the host opens round 1 from its wait between rounds, and round 1 aims for the
+    requested size; the nodes that arrived during training fill it, so it seals at once."""
+    rm, state = _sealed_at_1_of_3()
+    if synced:
+        state._sync_from_per_round_state()  # _round is 1 before the round opens
+        assert state._round == 1 and not state.store.check([state.round_done_key])
+    result = rm.request_restart("grow", 3)
+
+    state._wait_for_rendezvous_open(CONTROL_NODE)
+
+    assert state._round == 1 and state.store.get(state.round_done_key) == b"0"
+    _seed(state, [_node(i) for i in range(6)])
+    start = time.monotonic()
+    _close(state, min_nodes=2, max_nodes=8)
+    assert time.monotonic() - start < 1.0
+    seal = _seal(state)
+    assert (seal.reason, seal.target_replicas, seal.replicas) == (ROUND_SEAL_TARGET_MET, 3, 3)
+    assert result.result(timeout=0) is True
+    started = _of_type(rm.messages, RoundStarted)[-1]
+    assert (started.round, started.target) == (1, 3)
+
+
+def test_a_failure_round_opened_first_rejects_the_restart():
+    """A launcher opened round 1 after a failure before the host took the request: the round
+    keeps the failure round's target, the size before the failure."""
+    rm, state = _sealed_at_1_of_3()
+    state.open_rendezvous()  # as a launcher does after a failure
+    result = rm.request_restart("grow", 3)
+    state._sync_from_per_round_state()
+
+    state._wait_for_rendezvous_open(CONTROL_NODE)
+
+    assert result.result(timeout=0) is False
+    assert rm.round_opened(1, 1.5, 0.0) == 1
+
+
 # --- Participants ----------------------------------------------------------------------
 
 

@@ -38,6 +38,13 @@ class _TargetRequest:
     result: "Future[bool]"
 
 
+@dataclass(frozen=True)
+class _RestartRequest:
+    reason: str
+    target: int
+    result: "Future[bool]"
+
+
 class RendezvousManager:
     """Holds each elastic round's target, applies the EM's requests, and reports to the EM.
 
@@ -59,6 +66,9 @@ class RendezvousManager:
         self._listener = listener
         # Requests from the EM, applied on the rendezvous loop's thread.
         self._requests: "queue.SimpleQueue[_TargetRequest]" = queue.SimpleQueue()
+        self._restarts: "queue.SimpleQueue[_RestartRequest]" = queue.SimpleQueue()
+        # The restart the rendezvous loop took, until the round it opened for it opens.
+        self._restart: Optional[_RestartRequest] = None
         # The state below is only used on the rendezvous loop's thread.
         self._open_round: Optional[int] = None
         self._target: Optional[int] = None
@@ -100,13 +110,54 @@ class RendezvousManager:
         """Undo ``exclude_nodes`` for these nodes. Not implemented yet."""
         raise NotImplementedError("include_nodes is not implemented yet")
 
-    def request_restart(self, reason: str, target: int, exclude: Iterable[str] = ()) -> None:
-        """Start a planned restart: the next round opens with this target and these nodes excluded.
+    def request_restart(self, reason: str, target: int) -> "Future[bool]":
+        """Start a planned restart (e.g. a grow): open the next round, with this target.
 
-        The target and the exclusions come in one call, so the new round can't start with
-        outdated values. Not implemented yet.
+        The rendezvous loop takes the request while training runs, between rounds, and opens the
+        next round; launchers then stop their workers and rejoin, as after a failure. Returns a
+        future that the RM resolves when the loop takes the request: True if the round opens with
+        this target, False if the target isn't an allowed size or a round opened first (e.g.
+        after a failure).
         """
-        raise NotImplementedError("request_restart is not implemented yet")
+        result: "Future[bool]" = Future()
+        self._restarts.put(_RestartRequest(reason, target, result))
+        return result
+
+    def take_restart_request(self) -> Optional[str]:
+        """Called by the rendezvous loop while it waits between rounds: if a restart was requested,
+        take it, and return its reason; the loop then opens the next round, and ``round_opened``
+        gives that round the requested target. Returns None if there's none.
+
+        Of several requests, the latest valid one counts; the earlier ones are rejected."""
+        taken: Optional[_RestartRequest] = None
+        while True:
+            try:
+                request = self._restarts.get_nowait()
+            except queue.Empty:
+                break
+            if request.target not in self._config.replicas:
+                log.info(
+                    "Rejected restart to %s replicas: not an allowed size %s",
+                    request.target,
+                    list(self._config.replicas.allowed),
+                )
+                request.result.set_result(False)
+                continue
+            if taken is not None:
+                taken.result.set_result(False)
+            taken = request
+        if taken is None:
+            return None
+        # A request taken earlier whose round hasn't opened yet is replaced.
+        if self._restart is not None:
+            self._restart.result.set_result(False)
+        self._restart = taken
+        log.info(
+            "Opening the next round for a requested restart (%s), target %s replicas",
+            taken.reason,
+            taken.target,
+        )
+        return taken.reason
 
     # --- Calls from the rendezvous loop (the RM's thread) ----------------------------------------
 
@@ -122,6 +173,14 @@ class RendezvousManager:
         target = self._last_sealed_replicas if round_id > 0 else None
         if target is None:
             target = self._config.replicas.max
+        restart, self._restart = self._restart, None
+        if restart is not None:
+            # This round opened for the requested restart.
+            target = restart.target
+            restart.result.set_result(True)
+        else:
+            # A round opened for another reason (e.g. a failure) before the loop took them.
+            self._reject_restarts("round %s opened first" % round_id)
         self._open_round = round_id
         self._target = target
         self._last_capacity = None
@@ -206,6 +265,26 @@ class RendezvousManager:
             else:
                 surplus.extend(nodes)
         return spares, surplus
+
+    def cancel_restart(self, why: str) -> None:
+        """Called by the rendezvous loop when it couldn't open a round for the restart it took."""
+        restart, self._restart = self._restart, None
+        if restart is not None:
+            log.info(
+                "Rejected restart (%s) to %s replicas: %s", restart.reason, restart.target, why
+            )
+            restart.result.set_result(False)
+
+    def _reject_restarts(self, why: str) -> None:
+        while True:
+            try:
+                request = self._restarts.get_nowait()
+            except queue.Empty:
+                return
+            log.info(
+                "Rejected restart (%s) to %s replicas: %s", request.reason, request.target, why
+            )
+            request.result.set_result(False)
 
     def _reject_pending(self, why: str) -> None:
         while True:

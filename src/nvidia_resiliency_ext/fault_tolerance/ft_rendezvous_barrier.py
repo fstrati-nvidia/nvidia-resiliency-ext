@@ -1473,6 +1473,13 @@ class _RendezvousBarrierState:
                 log.info(msg)
                 raise RendezvousGracefulExitError(msg)
 
+            # Elastic rounds (store host only): a planned restart, e.g. a grow, opens the next
+            # round from here, as a launcher does after a failure.
+            rm = self.rendezvous_manager
+            if rm is not None and rm.take_restart_request() is not None:
+                if not self._open_round_for_restart():
+                    rm.cancel_restart("the next round was already open")
+
             # Check if round_done_key exists for the current round.
             # For round 0 it always exists (initialized in __init__). For round N > 0 it is
             # created by open_rendezvous() when a launcher detects a failure.
@@ -1519,6 +1526,33 @@ class _RendezvousBarrierState:
 
             wait_count += 1
             time.sleep(1.0)  # Poll every 1 second
+
+    def _open_round_for_restart(self) -> bool:
+        """Open the round after the closed one, for a planned restart (store host, Step 0).
+
+        While training runs, ``_round`` is the closed round N, or already N+1 once the per-round
+        scan advanced it (its round_done key doesn't exist yet). Either way, round N+1 opens.
+
+        Returns:
+            False if the next round was open already (e.g. a launcher opened it after a failure).
+        """
+        key = self.round_done_key
+        if not self.store.check([key]):
+            # _round is N+1, not opened yet.
+            self.store.set(key, "0".encode('utf-8'))
+            log.info(f"Opened round {self._round} for a requested restart")
+            self.publish_cycle_end_as_host()
+            return True
+        if int(self.store.get(key).decode('utf-8')) == 1:
+            # _round is the closed round N; N+1 may have been opened already.
+            next_key = round_done_key(self.run_id, self._round + 1)
+            opened = not self.store.check([next_key])
+            self.open_rendezvous()
+            self._sync_from_per_round_state()
+            if opened:
+                log.info(f"Opened round {self._round} for a requested restart")
+            return opened
+        return False  # the round is open already
 
     def attribution_stop_requested(self) -> bool:
         """Return whether the background attribution poller has latched a STOP verdict.
